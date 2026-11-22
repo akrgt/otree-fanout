@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fanout import MESSAGES, alive, summarize  # noqa: E402
+from fanout import MESSAGES, port_open, summarize  # noqa: E402
 
 STATE_PATH = Path(sys.argv[1])
 STATE = json.loads(STATE_PATH.read_text())
@@ -77,7 +77,7 @@ def status():
         except Exception as e:  # show the page even if one database cannot be read
             s = dict(k=k, session_config=INST[k]['session_config'], error=type(e).__name__)
         s['assigned'] = counts.get(k, 0)
-        s['alive'] = alive(INST[k]['pgid'])
+        s['alive'] = port_open(INST[k]['url'])   # the pgid changes on revive; the port does not
         s['admin'] = (f'/desk/open/{k}' if PUBLIC else
                       INST[k]['url'] + '/SessionMonitor/' + INST[k].get('session_code', ''))
         rows.append(s)

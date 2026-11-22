@@ -7,6 +7,8 @@ session, and a small front desk sends each participant to one of them.
   python fanout.py status fanout.toml   # head counts
   python fanout.py export fanout.toml   # merge every server's export into one CSV
   python fanout.py down   fanout.toml   # stop everything
+  python fanout.py revive fanout.toml   # restart any oTree server that has died, keeping its data (PostgreSQL only)
+  python fanout.py watch  fanout.toml   # keep checking, and revive automatically (runs until stopped)
 
 Keep run_dir outside synced folders (Dropbox etc.).
 """
@@ -15,9 +17,12 @@ import io
 import json
 import os
 import re
+import resource
 import secrets
+import shlex
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -241,8 +246,192 @@ def up(cfg):
     print(f"Admin password and REST key: {state_path(cfg)} (user admin / admin_password)")
 
 
+def port_open(url, timeout=1.0):
+    """True if something accepts connections at the host:port of url."""
+    host, port = url.split('://', 1)[-1].split('/')[0].rsplit(':', 1)
+    try:
+        socket.create_connection((host, int(port)), timeout).close()
+        return True
+    except OSError:
+        return False
+
+
+def health(inst, key):
+    """'ok', 'dead' (nothing listens on the port) or 'slow' (listening, but no answer in 10 seconds)."""
+    if not port_open(inst['url']):
+        return 'dead'
+    try:
+        http(inst['url'] + '/api/otree_version', key, timeout=10)
+        return 'ok'
+    except (urllib.error.URLError, ConnectionError, OSError):
+        return 'slow' if port_open(inst['url']) else 'dead'
+
+
+def group_members(pgid, word='otree'):
+    """Pids in process group pgid whose command line contains word. After a reboot a pgid may belong to
+    some other program, so nothing is killed on the pgid alone."""
+    out = subprocess.run(['ps', '-eo', 'pid=,pgid=,args='], capture_output=True, text=True).stdout
+    pids = []
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[1] == str(pgid) and word in parts[2]:
+            pids.append(int(parts[0]))
+    return pids
+
+
+def kill_group(pgid, word='otree'):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        pids = group_members(pgid, word)
+        if not pids:
+            return
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        time.sleep(2)
+
+
+def raise_nofile():
+    """Every participant holds at least one connection; do not restart a server under the default limit of 1,024."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = 65536 if hard == resource.RLIM_INFINITY else min(65536, hard)
+    if soft != resource.RLIM_INFINITY and soft < want:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+
+
+def revive_instance(cfg, st, i):
+    """Start one oTree server again on the same database. Nothing is copied, appended or reset."""
+    if not i.get('db_url'):
+        sys.exit('revive needs PostgreSQL (database_url): with SQLite a killed oTree loses what it had not yet saved')
+    kill_group(i['pgid'])  # what is left of the old one, e.g. its timeout worker (two workers would both submit timeouts)
+    raise_nofile()
+    env = dict(os.environ, PORT=str(i['port']), OTREE_PRODUCTION='1', OTREE_AUTH_LEVEL='STUDY',
+               OTREE_ADMIN_PASSWORD=st['admin_password'], OTREE_REST_KEY=st['rest_key'], PYTHONUNBUFFERED='1',
+               DATABASE_URL=i['db_url'], FANOUT_DATABASE_URL=i['db_url'])
+    otree_bin = shutil.which(cfg['otree']) or cfg['otree']
+    env['PATH'] = str(Path(otree_bin).resolve().parent) + os.pathsep + env.get('PATH', '')
+    log = open(Path(i['dir']) / 'server.log', 'a')
+    log.write(f"\n---- revived by otree-fanout at {time.strftime('%Y-%m-%d %H:%M:%S')} ----\n")
+    log.flush()
+    p = subprocess.Popen([cfg['otree'], 'prodserver', f"{cfg['host']}:{i['port']}"], cwd=i['dir'], env=env,
+                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    i['pgid'] = p.pid
+    state_path(cfg).write_text(json.dumps(st, indent=1))
+    for _ in range(120):
+        try:
+            http(i['url'] + '/api/otree_version', st['rest_key'], timeout=3)
+            return True
+        except (urllib.error.URLError, ConnectionError, OSError):
+            time.sleep(0.5)
+    return False
+
+
+def revive_desk(cfg, st):
+    if st.get('desk_pgid'):
+        kill_group(st['desk_pgid'], 'desk.py')
+    raise_nofile()
+    log = open(cfg['run_dir'] / 'desk.log', 'a')
+    p = subprocess.Popen([sys.executable, str(HERE / 'desk.py'), str(state_path(cfg)), cfg['host'],
+                          str(cfg['desk_port'])], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    st['desk_pgid'] = p.pid
+    state_path(cfg).write_text(json.dumps(st, indent=1))
+    for _ in range(40):
+        if port_open(st['desk_url']):
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def revive(cfg):
+    """Restart whatever is not answering. Servers that answer are left alone."""
+    st = read_state(cfg)
+    n = 0
+    for i in st['instances']:
+        h = health(i, st['rest_key'])
+        if h == 'ok':
+            continue
+        ok = revive_instance(cfg, st, i)
+        n += 1
+        print(f"oTree {i['k']} was {h}: {'running again' if ok else 'DID NOT START, see ' + i['dir'] + '/server.log'}")
+    if not port_open(st['desk_url']):
+        n += 1
+        print('front desk was dead:', 'running again' if revive_desk(cfg, st) else 'DID NOT START, see desk.log')
+    if not n:
+        print('Everything answers; nothing was restarted.')
+
+
+def watch(cfg, every=3, max_revives=5, window=600):
+    """Check every few seconds and revive what has died. A server that keeps dying (full disk, database
+    down) is revived at most max_revives times per window seconds; after that it is only reported."""
+    run = cfg['run_dir']
+    pid_file = run / 'watch.pid'
+    if pid_file.exists():
+        old = pid_file.read_text().strip()
+        if old.isdigit() and any('fanout.py' in line and ' watch' in line for line in subprocess.run(
+                ['ps', '-p', old, '-o', 'args='], capture_output=True, text=True).stdout.splitlines()):
+            sys.exit(f'A watcher is already running (pid {old}).')
+    pid_file.write_text(str(os.getpid()))
+    history, slow, gave_up = {}, {}, set()
+
+    def say(msg):
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+        print(line, flush=True)
+        with open(run / 'watch.log', 'a') as f:
+            f.write(line + '\n')
+        if cfg.get('notify'):  # a command of your own; the message is passed as its last argument
+            try:
+                subprocess.Popen(shlex.split(os.path.expanduser(cfg['notify'])) + [msg],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as e:
+                print('notify failed:', e, flush=True)
+
+    say(f'watching {len(read_state(cfg)["instances"])} oTree servers and the front desk')
+    try:
+        while True:
+            st = read_state(cfg)
+            for i in st['instances']:
+                k = i['k']
+                h = health(i, st['rest_key'])
+                slow[k] = slow.get(k, 0) + 1 if h == 'slow' else 0
+                if h == 'ok' or (h == 'slow' and slow[k] < 3) or k in gave_up:
+                    continue
+                recent = [t for t in history.get(k, []) if time.time() - t < window]
+                if len(recent) >= max_revives:
+                    gave_up.add(k)
+                    say(f'oTree {k} ({i["session_config"]}) keeps dying; NOT revived again. Look at {i["dir"]}/server.log')
+                    continue
+                t0 = time.time()
+                ok = revive_instance(cfg, st, i)
+                history[k] = recent + [time.time()]
+                slow[k] = 0
+                say(f'oTree {k} ({i["session_config"]}) was {h}; '
+                    + (f'running again after {time.time() - t0:.1f} s' if ok else 'revive FAILED'))
+            if not port_open(st['desk_url']) and 'desk' not in gave_up:
+                recent = [t for t in history.get('desk', []) if time.time() - t < window]
+                if len(recent) >= max_revives:
+                    gave_up.add('desk')
+                    say('front desk keeps dying; NOT revived again. Look at desk.log')
+                else:
+                    ok = revive_desk(cfg, st)
+                    history['desk'] = recent + [time.time()]
+                    say('front desk was dead; ' + ('running again' if ok else 'revive FAILED'))
+            time.sleep(every)
+    finally:
+        if pid_file.exists() and pid_file.read_text().strip() == str(os.getpid()):
+            pid_file.unlink()
+
+
 def down(cfg):
     st = read_state(cfg)
+    pid_file = cfg['run_dir'] / 'watch.pid'
+    if pid_file.exists():  # stop the watcher first, or it would bring everything back
+        w = pid_file.read_text().strip()
+        if w.isdigit() and any('fanout.py' in line for line in subprocess.run(
+                ['ps', '-p', w, '-o', 'args='], capture_output=True, text=True).stdout.splitlines()):
+            os.kill(int(w), signal.SIGTERM)
+            time.sleep(1)
+            print('Stopped the watcher')
     pgids = [i['pgid'] for i in st['instances']] + ([st['desk_pgid']] if st.get('desk_pgid') else [])
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for g in pgids:
@@ -305,7 +494,7 @@ def status(cfg):
     for i in st['instances']:
         s = summarize(i)
         print(f"{s['k']:>5} {s['session_config']:<24} {s['slots']:>5} {s['started']:>7} {s['playing']:>6} "
-              f"{s['waiting']:>7} {s['stale']:>5} {s['finished']:>8}  {'yes' if alive(i['pgid']) else 'NO'}")
+              f"{s['waiting']:>7} {s['stale']:>5} {s['finished']:>8}  {'yes' if port_open(i['url']) else 'NO'}")
 
 
 def export(cfg):
@@ -332,6 +521,8 @@ def export(cfg):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] not in ('up', 'down', 'status', 'export'):
+    if len(sys.argv) != 3 or sys.argv[1] not in ('up', 'down', 'status', 'export', 'revive', 'watch'):
         sys.exit(__doc__)
-    {'up': up, 'down': down, 'status': status, 'export': export}[sys.argv[1]](load(sys.argv[2]))
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))  # so that "finally" blocks run when stopped
+    {'up': up, 'down': down, 'status': status, 'export': export, 'revive': revive,
+     'watch': watch}[sys.argv[1]](load(sys.argv[2]))

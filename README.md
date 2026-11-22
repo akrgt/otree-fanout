@@ -93,7 +93,11 @@ labels, tabs of one browser count as the same participant. The oTree admin pages
    ~/fanout/venv/bin/python fanout.py up my_study.toml
    sudo cp <run_dir>/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
    ```
-   The servers keep running after you log out. They are not restarted automatically if the machine reboots.
+   The servers keep running after you log out. Then start the watcher, which restarts an oTree
+   server that dies (it keeps running in the background; `down` stops it):
+   ```
+   nohup ~/fanout/venv/bin/python fanout.py watch my_study.toml > watch.out 2>&1 &
+   ```
 6. **Check before recruiting.** Open `<public_url>/desk` (user `admin`; the password is
    `admin_password` in `<run_dir>/state.json`). Go through the study yourself, including
    closing a window and opening the link again. Each test participant needs a separate browser
@@ -221,8 +225,12 @@ their oTree server. The participant sees one address from start to finish.
   submissions on `timeout_seconds` fail when many happen at once.
 - **"Finished" on the overview** counts everyone who reached the last page, including people moved
   there by timeouts. Count completions for your analysis from the data.
-- **A stopped oTree server is not replaced.** If one oTree server stops, the overview shows `NO` in
-  the `Up` column, but new arrivals are still sent to it and nothing restarts it. Watch the overview.
+- **If an oTree server dies.** Its participants see an error page until it is back; other servers go
+  on. `fanout.py revive` restarts whatever no longer answers, on the same database, so participants
+  continue where they were after reloading the page. `fanout.py watch` does this automatically
+  within seconds (see [Keeping servers alive](#keeping-servers-alive)). PostgreSQL only. After a
+  reboot of the machine nothing starts by itself: log in and run `revive`, then `watch`. Never use
+  `up` for this; it erases the data.
 - **Use a separate browser profile for admin pages.** Opening a server's admin pages from `/desk`
   switches that browser to that server. Do not play a test participant in the same browser profile.
 - **Cookies last 24 hours.** The cookies that remember a participant's server expire after one day.
@@ -233,6 +241,21 @@ their oTree server. The participant sees one address from start to finish.
 - **Keep `state.json` private.** It holds the admin password and oTree's REST key.
 - If `settings.py` sets `DATABASE_URL` itself, the copy overrides it with the configured value, and
   `up` checks where each server is really connected before erasing anything.
+
+## Keeping servers alive
+
+`watch` checks every oTree server and the front desk every three seconds. When one does not answer,
+it stops what is left of it and starts it again on the same database, without copying or resetting
+anything, and writes a line to `<run_dir>/watch.log`. A server that dies five times within ten
+minutes (a full disk, a stopped database) is no longer restarted, only reported. To be told at once,
+set `notify = "your-command"` in the config; the message is passed to it as the last argument.
+
+In one test with 168 simulated participants in seven conditions, oTree servers were killed 15 times
+(one every 45 seconds, at all stages of the study) and the front desk twice. Each was answering
+again within four seconds of being killed; every participant who reloaded the page continued, all
+groups finished or ended as the app intends, and the data had no inconsistencies. Limits: requests
+made during those seconds fail (the participant must reload), and a page timeout that falls due
+while the server is down is not submitted by oTree afterwards.
 
 ## Load test
 
@@ -252,7 +275,7 @@ a starting point for writing the same for your pages.
 
 | File | Purpose |
 |---|---|
-| `fanout.py` | the commands `up`, `status`, `export`, `down` |
+| `fanout.py` | the commands `up`, `status`, `export`, `down`, `revive`, `watch` |
 | `desk.py` | the front desk (assigns participants to servers) and the overview page |
 | `deploy/setup_ubuntu.sh` | one-time server setup |
 | `fanout.toml` | example config for the bundled example |
