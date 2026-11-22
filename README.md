@@ -123,7 +123,7 @@ failed requests in about 159,000; the median response time was 0.10 s and the sl
 2.4 s. One oTree server used up to about three quarters of one core. Your numbers will depend on
 your app, so run the bots against your own study before recruiting.
 
-`bots.py` is written for `example_project`. For your own app you will need bots that follow your
+`bots.py` needs two extra packages (`pip install httpx websockets`) and is written for `example_project`. For your own app you will need bots that follow your
 pages; `bots.py` is a starting point (it shows how to wait on oTree's wait pages over a websocket).
 
 ## License and citation

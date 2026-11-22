@@ -28,7 +28,7 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SKIP = shutil.ignore_patterns('db.sqlite3', '__pycache__', '_trash*', '*.pyc', '.git')
+SKIP = shutil.ignore_patterns('db.sqlite3', '__pycache__', '_trash*', '*.pyc', '.git', '.DS_Store', '._*')
 # Text shown to participants by the front desk. Override any of them in the [messages] table of the config.
 MESSAGES = dict(
     full='This study has reached its number of participants.',
@@ -143,7 +143,10 @@ def up(cfg):
         for t in d.rglob('*.html'):
             # A template that has blank lines before {% extends %} makes oTree add a second extends,
             # and the page is rendered twice. Strip the leading whitespace in the copy.
-            text = t.read_text(encoding='utf-8')
+            try:
+                text = t.read_text(encoding='utf-8')
+            except UnicodeDecodeError:  # not a text template (or not UTF-8): leave it alone
+                continue
             if text != text.lstrip() and text.lstrip().startswith('{% extends'):
                 t.write_text(text.lstrip(), encoding='utf-8')
                 if k == 1:
