@@ -25,7 +25,8 @@ You watch all servers on one page and download one merged CSV at the end.
 - It runs on a Linux server that you manage yourself (for example a cloud virtual machine with
   Ubuntu). It is not an add-on for Heroku or oTree Hub.
 
-Requires oTree 6.0 (tested with 6.0.14), Python 3.11+ and PostgreSQL.
+Requires oTree 6.0 (tested with 6.0.14) and Python 3.11+, on Linux or macOS (not Windows, except
+inside WSL). A real study also needs PostgreSQL; the quick trial below does not.
 
 ## What you see while the study runs
 
@@ -37,7 +38,8 @@ opens that server's ordinary oTree admin pages.
 
 ## Try it on your own computer (5 minutes)
 
-This runs the bundled example (a small public goods game, two conditions) with simulated participants.
+This runs the bundled example (a small public goods game, two conditions) with simulated
+participants, on Linux or macOS. No PostgreSQL or web server is needed for this trial.
 
 ```
 git clone https://github.com/akrgt/otree-fanout.git
@@ -50,29 +52,41 @@ python fanout.py export fanout.toml      # one merged CSV
 python fanout.py down fanout.toml        # stop everything
 ```
 
-While it runs, open `http://127.0.0.1:8100/desk` for the overview page and
-`http://127.0.0.1:8100/join` to enter as a participant yourself.
+While it runs (that is, before `down`), open `http://127.0.0.1:8100/desk` for the overview page.
+`export` prints where it wrote the merged file (`<run_dir>/export/all_wide.csv`; `run_dir` is set in
+`fanout.toml`).
+
+The 16 simulated participants take every seat of the example. To go through the pages yourself, run
+`down` and `up` again without `bots.py`, and open eight browser tabs with a different label in each:
+`http://127.0.0.1:8100/join?participant_label=p1`, `...=p2`, up to `p8`. The tabs go to the two
+conditions in turn, and each condition needs four players to form a group. Without different
+labels, tabs of one browser count as the same participant. The oTree admin pages ask for the user
+`admin` and the `admin_password` written in `<run_dir>/state.json`.
 
 ## Run a real study on a server
 
 > **Warning: `up` erases the databases it is pointed at.** It runs `otree resetdb` on every database
 > in the config each time. Never run `up` again until you have exported and copied the data of the
-> previous run. To change the config in the middle of a study is not possible.
+> previous run. The config cannot be changed in the middle of a study.
 
 1. **Get a server.** A fresh Ubuntu 22.04 or 24.04 machine with a fixed public IP address, with
    ports 80 and 443 open in the provider's firewall. Plan one CPU core per oTree server, plus a few spare.
-2. **Install.** Copy this repository to the server and run the setup script once, giving the number
-   of oTree servers you want (it needs `sudo`). It installs PostgreSQL, the web server Caddy and
+2. **Install.** Log in to the server, download this repository and run the setup script once,
+   giving the number of oTree servers you want (it needs `sudo`). It installs PostgreSQL, the web server Caddy and
    oTree, creates one empty database per oTree server, and stores a random database password in
    `~/fanout/db.env`.
    ```
+   git clone https://github.com/akrgt/otree-fanout.git
+   cd otree-fanout
    bash deploy/setup_ubuntu.sh 7
    ```
 3. **Copy your oTree project to the server.** It needs one session config per condition (see
    [Preparing your project](#preparing-your-project)).
-4. **Write the config file** (see [Config](#config-toml)): where your project is, the public address,
-   and one `[[instance]]` block per oTree server.
-5. **Start.**
+4. **Write the config file.** Create a text file in the repository folder, for example
+   `my_study.toml`, following [Config](#config-toml): where your project is, the public address, and
+   one `[[instance]]` block per oTree server. In the steps below, `<run_dir>` and `<public_url>`
+   stand for the values you wrote there.
+5. **Start.** Run these in the repository folder.
    ```
    source ~/fanout/db.env        # database password
    ulimit -n 65536               # allow many simultaneous connections (see Things to know)
@@ -81,11 +95,13 @@ While it runs, open `http://127.0.0.1:8100/desk` for the overview page and
    ```
    The servers keep running after you log out. They are not restarted automatically if the machine reboots.
 6. **Check before recruiting.** Open `<public_url>/desk` (user `admin`; the password is
-   `admin_password` in `<run_dir>/state.json`). Go through the study yourself in a few browser
-   windows, including closing a window and opening the link again. Then run `up` once more to start
-   from empty databases.
+   `admin_password` in `<run_dir>/state.json`). Go through the study yourself, including
+   closing a window and opening the link again. Each test participant needs a separate browser
+   profile or device (windows of one browser share cookies, so they cannot be on two oTree servers
+   at once), and each condition needs a full group to get past its wait pages. Then run `down` and `up` once
+   more to start from empty databases. Each `up` creates a new admin password.
 7. **Recruit.** Hand out the link printed by `up`. Watch `/desk`.
-8. **Finish.** Export, copy the CSV off the server, and only then stop.
+8. **Finish.** Export, copy `<run_dir>/export/all_wide.csv` off the server, and only then stop.
    ```
    ~/fanout/venv/bin/python fanout.py export my_study.toml
    ~/fanout/venv/bin/python fanout.py down my_study.toml
@@ -97,6 +113,9 @@ While it runs, open `http://127.0.0.1:8100/desk` for the overview page and
 rotation over the servers in the order of the config: with conditions A, B, C the first arrival goes
 to A, the second to B, the third to C, the fourth to A, and so on. Conditions therefore fill evenly
 over time. A full server is skipped. When every seat is taken, later visitors are told the study is full.
+
+A seat is taken at the moment a person opens the link, and it is not given back if that person
+leaves without finishing. Set `participants` somewhat above the number of completed responses you need.
 
 If your recruitment platform can add an ID to the link, use `<entrance>/join?participant_label=<ID>`.
 A participant who opens the link again with the same ID returns to the same oTree server and the
@@ -161,12 +180,15 @@ Your app code (pages, models, templates) is used as it is. A few things to check
   the column `fanout_instance`, to identify people in the merged data.
 - **Your project folder is not modified.** `up` copies it into `run_dir` and appends a few lines to
   the copy's `settings.py` (database address, rooms, and the debug setting, so that participants
-  never see oTree's debug panel).
+  never see oTree's debug panel). In the copy it also removes blank lines in front of
+  `{% extends %}` at the top of a template, which would make oTree render the page twice.
 
 ## Data
 
 `export` downloads oTree's "all apps (wide)" CSV from every server and stacks them into one file,
-adding the columns `fanout_instance` (server number) and `fanout_session_config`. Other exports
+adding the columns `fanout_instance` (server number) and `fanout_session_config`. As in oTree's own
+export, there is one row per seat, including seats nobody used; `participant.visited` tells them
+apart. Other exports
 (page times, custom exports, chat logs) are not merged; download them from each server's admin
 pages, which you reach from `/desk`.
 
@@ -199,6 +221,15 @@ their oTree server. The participant sees one address from start to finish.
   submissions on `timeout_seconds` fail when many happen at once.
 - **"Finished" on the overview** counts everyone who reached the last page, including people moved
   there by timeouts. Count completions for your analysis from the data.
+- **A stopped oTree server is not replaced.** If one oTree server stops, the overview shows `NO` in
+  the `Up` column, but new arrivals are still sent to it and nothing restarts it. Watch the overview.
+- **Use a separate browser profile for admin pages.** Opening a server's admin pages from `/desk`
+  switches that browser to that server. Do not play a test participant in the same browser profile.
+- **Cookies last 24 hours.** The cookies that remember a participant's server expire after one day.
+  For a study in which people come back later than that, hand out links with an ID or personal
+  links, and tell participants to return through the same link.
+- **Old run folders are kept.** Each `up` renames the previous `run_dir` to `<run_dir>_old_<time>`
+  (logs, exports and the password file of that run). The PostgreSQL databases are not kept: they are erased.
 - **Keep `state.json` private.** It holds the admin password and oTree's REST key.
 - If `settings.py` sets `DATABASE_URL` itself, the copy overrides it with the configured value, and
   `up` checks where each server is really connected before erasing anything.
