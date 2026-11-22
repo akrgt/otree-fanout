@@ -1,157 +1,232 @@
 # otree-fanout
 
-Run many independent [oTree](https://www.otree.org/) servers side by side as one study, without changing oTree.
+Run a large [oTree](https://www.otree.org/) study as several independent oTree servers on one machine,
+behind one participant link, with one monitoring page and one combined data file. oTree itself is not changed.
 
 [日本語の説明はこちら](README.ja.md)
 
-An oTree server handles requests one at a time in a single process. In a study where participants
-interact in groups (a public goods game, for example), a few hundred simultaneous participants make
-response times grow even when most CPU cores are idle. otree-fanout starts a separate oTree server
-for each condition (or several per condition), each with its own database, and puts one entrance,
-one overview page and one merged export in front of them. Groups are always formed inside a single
-oTree server, so your app code does not change.
+**The problem.** One oTree server works through participants' page loads and live updates one at a
+time, on a single CPU core. When a few hundred people take part at the same moment in a study with
+groups (a public goods game, for example), pages get slow, even if the machine has many idle cores.
+
+**What this tool does.** It starts one oTree server per condition, each with its own database, on
+the same machine. Participants all open the same link and are sent to one of the servers.
+You watch all servers on one page and download one merged CSV at the end.
 
 ![One entrance in front of several independent oTree servers, each with its own database](docs/architecture.png)
 
-- Requires oTree 6.0 (tested with 6.0.14), Python 3.11+ and PostgreSQL
-- oTree is not patched. Your project is not edited either: `up` works on a copy, and appends a few
-  lines to the copy's `settings.py`
+**Is it for you?**
+
+- Yes, if your participants can be divided into separate pools that never interact with each other
+  (typically: one pool per condition), and you expect more simultaneous participants than one oTree
+  server handles comfortably. In our test, one oTree server with 320 simultaneous participants used
+  about three quarters of a CPU core (see [Load test](#load-test)).
+- No, if all participants must be able to meet in one group or one market. Groups cannot span servers.
+- It runs on a Linux server that you manage yourself (for example a cloud virtual machine with
+  Ubuntu). It is not an add-on for Heroku or oTree Hub.
+
+Requires oTree 6.0 (tested with 6.0.14), Python 3.11+ and PostgreSQL.
+
+## What you see while the study runs
+
+One page lists every server: how many participants were assigned, have started, are active, are
+waiting, have gone idle, have finished, and which pages they are on. Clicking a server number
+opens that server's ordinary oTree admin pages.
+
+![The overview page: head counts by session config and by oTree server](docs/overview.png)
+
+## Try it on your own computer (5 minutes)
+
+This runs the bundled example (a small public goods game, two conditions) with simulated participants.
+
+```
+git clone https://github.com/akrgt/otree-fanout.git
+cd otree-fanout
+pip install "otree==6.0.14" httpx websockets
+python fanout.py up fanout.toml          # starts two oTree servers and the front desk
+python bots.py --desk http://127.0.0.1:8100 --n 16 --out bots_out   # 16 simulated participants
+python fanout.py status fanout.toml      # head counts
+python fanout.py export fanout.toml      # one merged CSV
+python fanout.py down fanout.toml        # stop everything
+```
+
+While it runs, open `http://127.0.0.1:8100/desk` for the overview page and
+`http://127.0.0.1:8100/join` to enter as a participant yourself.
+
+## Run a real study on a server
+
+> **Warning: `up` erases the databases it is pointed at.** It runs `otree resetdb` on every database
+> in the config each time. Never run `up` again until you have exported and copied the data of the
+> previous run. To change the config in the middle of a study is not possible.
+
+1. **Get a server.** A fresh Ubuntu 22.04 or 24.04 machine with a fixed public IP address, with
+   ports 80 and 443 open in the provider's firewall. Plan one CPU core per oTree server, plus a few spare.
+2. **Install.** Copy this repository to the server and run the setup script once, giving the number
+   of oTree servers you want (it needs `sudo`). It installs PostgreSQL, the web server Caddy and
+   oTree, creates one empty database per oTree server, and stores a random database password in
+   `~/fanout/db.env`.
+   ```
+   bash deploy/setup_ubuntu.sh 7
+   ```
+3. **Copy your oTree project to the server.** It needs one session config per condition (see
+   [Preparing your project](#preparing-your-project)).
+4. **Write the config file** (see [Config](#config-toml)): where your project is, the public address,
+   and one `[[instance]]` block per oTree server.
+5. **Start.**
+   ```
+   source ~/fanout/db.env        # database password
+   ulimit -n 65536               # allow many simultaneous connections (see Things to know)
+   ~/fanout/venv/bin/python fanout.py up my_study.toml
+   sudo cp <run_dir>/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
+   ```
+   The servers keep running after you log out. They are not restarted automatically if the machine reboots.
+6. **Check before recruiting.** Open `<public_url>/desk` (user `admin`; the password is
+   `admin_password` in `<run_dir>/state.json`). Go through the study yourself in a few browser
+   windows, including closing a window and opening the link again. Then run `up` once more to start
+   from empty databases.
+7. **Recruit.** Hand out the link printed by `up`. Watch `/desk`.
+8. **Finish.** Export, copy the CSV off the server, and only then stop.
+   ```
+   ~/fanout/venv/bin/python fanout.py export my_study.toml
+   ~/fanout/venv/bin/python fanout.py down my_study.toml
+   ```
+
+## How participants are assigned
+
+**One link for everyone (default).** Everyone gets `<entrance>/join`. New arrivals are assigned in
+rotation over the servers in the order of the config: with conditions A, B, C the first arrival goes
+to A, the second to B, the third to C, the fourth to A, and so on. Conditions therefore fill evenly
+over time. A full server is skipped. When every seat is taken, later visitors are told the study is full.
+
+If your recruitment platform can add an ID to the link, use `<entrance>/join?participant_label=<ID>`.
+A participant who opens the link again with the same ID returns to the same oTree server and the
+same participant record. Without an ID, the tool issues one and stores it in a browser cookie, so
+returning only works in the same browser.
+
+**Personal links (you decide the condition).** If you hand out one link per participant and want to
+fix each person's condition in advance, describe the labels in the config:
+
+```toml
+room = "room{k}"            # one room per oTree server: room1, room2, ...
+labels = "x{k}{n:04d}"      # x10001, x10002, ... : {k} = server number, {n:04d} = running number, four digits
+labels_per_instance = 3000  # how many labels to prepare per server
+```
+
+The links then look like `<entrance>/room/room1?participant_label=x10001`. The label decides the
+server. Labels that are not on the list, and visits without a label, are refused. You may prepare
+more labels than there are seats (`participants`); seats are taken in order of arrival.
+
+## Config (TOML)
+
+```toml
+project = "~/my_otree_project"       # your oTree project (the folder with settings.py)
+run_dir = "~/fanout/run"             # working folder; the tool copies your project here (not inside Dropbox etc.)
+otree = "~/fanout/venv/bin/otree"    # the otree command to use
+host = "127.0.0.1"
+desk_port = 8100                     # internal port of the front desk and overview
+base_port = 8101                     # internal ports of the oTree servers: 8101, 8102, ...
+room = "main"
+database_url = "postgresql://fanout:${FANOUT_DB_PASSWORD}@localhost/fanout_{k}"
+        # {k} is replaced by the server number (1, 2, ...); ${FANOUT_DB_PASSWORD} is read from the environment.
+        # deploy/setup_ubuntu.sh creates these databases and the password.
+public_url = "https://203.0.113.10"  # the address participants use; leave out when trying things locally
+
+[[instance]]                         # one block per oTree server
+session_config = "condition_a"       # name of a session config in your settings.py
+participants = 240                   # number of seats (a multiple of your group size)
+
+[[instance]]
+session_config = "condition_b"
+participants = 240
+
+[messages]                           # optional: text shown to participants by the entrance (default English)
+full = "This study has reached its number of participants."
+invalid = "This link cannot be used. Please open the link you were given, exactly as it is."
+reopen = "Please open the link you were given again. You will continue from where you left off."
+```
+
+`public_url` may be a domain name or a bare IP address. With an IP address, Caddy (version 2.10 or
+later; the setup script installs it) requests a free certificate for the address from Let's Encrypt,
+so participants get `https://` without your buying a domain. A domain name looks more trustworthy
+to participants; use one if you have it.
+
+## Preparing your project
+
+Your app code (pages, models, templates) is used as it is. A few things to check:
+
+- **One session config per condition.** Each oTree server runs one session config. If you now assign
+  treatments at random inside a single session config, that still works, but all of it then runs on
+  one server. To spread the load, define one session config per condition.
+- **`id_in_session` starts at 1 on every server.** Use `participant.code` or the label, together with
+  the column `fanout_instance`, to identify people in the merged data.
+- **Your project folder is not modified.** `up` copies it into `run_dir` and appends a few lines to
+  the copy's `settings.py` (database address, rooms, and the debug setting, so that participants
+  never see oTree's debug panel).
+
+## Data
+
+`export` downloads oTree's "all apps (wide)" CSV from every server and stacks them into one file,
+adding the columns `fanout_instance` (server number) and `fanout_session_config`. Other exports
+(page times, custom exports, chat logs) are not merged; download them from each server's admin
+pages, which you reach from `/desk`.
 
 ## How it works
 
-**Why one oTree server is not enough.** oTree serves page requests and websocket messages under a
-single lock in a single process, so one oTree server uses one CPU core no matter how many the
-machine has. Running several processes for the same session does not work for group tasks: the
-"everyone has arrived" signal of a wait page only reaches participants in the same process.
+**Why one oTree server uses one core.** oTree processes page loads and live updates (the websocket
+messages behind wait pages and live pages) strictly one after another inside one Python process.
+Starting several processes for the same session does not help group tasks: the "everyone has
+arrived" signal of a wait page only reaches participants connected to the same process.
 
-**What otree-fanout does instead.** Each condition gets its own oTree server and its own database.
-A group never spans two servers, so wait pages and grouping by arrival time work exactly as they do
-in a single oTree. With seven conditions, seven cores are in use instead of one.
+**Why separate servers work.** A group never spans two servers, so wait pages and grouping by
+arrival time behave within each server as they do in an ordinary oTree. Several servers run at the
+same time, so several cores are used.
 
-**How a participant reaches the right server.** Everyone opens the same address. On the first visit
-the front desk picks a server (the next one in turn, or the one named by the participant's label),
-remembers the choice, and sets a cookie. From then on the public entrance reads the cookie and
-passes every request and websocket of that participant straight to that oTree server. Someone who
-reopens the link gets the same seat.
+**How a participant reaches the right server.** On the first visit, the front desk (a small program
+in this repository) picks a server, remembers the choice, and sets a browser cookie. From then on
+the web server in front (Caddy) reads the cookie and passes that participant's traffic straight to
+their oTree server. The participant sees one address from start to finish.
 
 ![The front desk sets a cookie on the first visit; afterwards the entrance routes by that cookie](docs/routing.png)
 
-**What happens to your project.** `up` copies the project into the working folder and starts the
-servers from the copy. The copy's `settings.py` gets a few lines appended (database address, rooms,
-debug setting); the original is left untouched.
+## Things to know
+
+- **Splitting one condition over several servers has a cost.** Grouping by arrival time
+  (`group_by_arrival_time`) only matches people on the same server. More servers per condition means
+  longer waits for a group and more people left without one. Start with one server per condition.
+- **`ulimit -n 65536`.** Linux limits how many connections a program may hold open (1,024 by
+  default), and every participant holds at least one. Run this in the same terminal just before `up`.
+- **Page timeouts need PostgreSQL.** With SQLite (oTree's default file database), automatic
+  submissions on `timeout_seconds` fail when many happen at once.
+- **"Finished" on the overview** counts everyone who reached the last page, including people moved
+  there by timeouts. Count completions for your analysis from the data.
+- **Keep `state.json` private.** It holds the admin password and oTree's REST key.
+- If `settings.py` sets `DATABASE_URL` itself, the copy overrides it with the configured value, and
+  `up` checks where each server is really connected before erasing anything.
+
+## Load test
+
+In one test, seven conditions with 320 participants each (a four-player, ten-round public goods
+game) ran on one 16-vCPU cloud server over HTTPS: 2,232 simulated participants arriving within one
+minute and playing at human speed, plus a few real browsers. None of about 159,000 requests failed.
+One oTree server used at most about three quarters of one core.
+
+![Response times in the load test: median 0.10 s, 95th percentile 0.55 s, 99th percentile 1.03 s, slowest 2.43 s](docs/response_time.png)
+
+This is one app on one machine, with simulated participants sent from a single location. It has
+not yet been repeated with human participants. Test your own study before recruiting: `bots.py`
+simulates participants over the network (without opening browsers) for the bundled example, and is
+a starting point for writing the same for your pages.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `fanout.py` | `up` (start), `status` (head counts), `export` (merged export), `down` (stop) |
-| `desk.py` | the front desk that sends participants to an oTree server, and the overview page |
-| `deploy/setup_ubuntu.sh` | prepares an Ubuntu server: PostgreSQL, Caddy, a virtualenv with oTree |
-| `example_project/` | a small public goods game for trying things out (intro, groups of four by arrival time, three rounds) |
-| `bots.py`, `check_example.py` | load-test bots (no browser) and an export checker for `example_project` |
-| `fanout.toml` | example config |
-
-## Usage
-
-```
-python fanout.py up     fanout.toml   # start N oTree servers and the front desk; create one session in each
-python fanout.py status fanout.toml   # head counts
-python fanout.py export fanout.toml   # merge every server's wide export into one CSV
-python fanout.py down   fanout.toml   # stop everything
-```
-
-Participants get a single link (`<entrance>/join`). The front desk deals them out one by one in the
-order of the config, and sends someone who reopens the link back to the same seat on the same
-server. If your recruitment platform can pass an ID, add `?participant_label=<ID>`; if not, the desk
-issues an ID and remembers it in a cookie.
-
-The merged export has two extra columns, `fanout_instance` and `fanout_session_config`.
-
-## Config (TOML)
-
-```toml
-project = "example_project"          # your oTree project
-run_dir = "~/otree_run/fanout_run"   # working folder (outside synced folders such as Dropbox)
-otree = "otree"                      # the otree command (an absolute path into a virtualenv is safest)
-host = "127.0.0.1"
-desk_port = 8100                     # front desk and overview
-base_port = 8101                     # oTree servers use 8101, 8102, ...
-room = "main"
-database_url = "postgresql://USER:${FANOUT_DB_PASSWORD}@localhost/fanout_{k}"   # {k} = server number; create the databases first
-public_url = "https://exp.example.org"                                          # only when serving participants from outside
-
-[[instance]]                         # participants are dealt out in this order
-session_config = "condition_a"
-participants = 240
-
-[[instance]]
-session_config = "condition_b"
-participants = 240
-```
-
-## Personal links (the label decides the condition)
-
-If you hand out one link per participant and want to decide the condition yourself, describe the
-labels in the config:
-
-```toml
-room = "room{k}"            # one room per oTree server: room1, room2, ...
-labels = "x{k}{n:04d}"      # labels: x10001, x10002, ...  ({k} = server number, {n} = running number)
-labels_per_instance = 3000  # how many labels to issue per server
-```
-
-The links look like `<entrance>/room/room1?participant_label=x10001`. The desk reads the label and
-sends the participant to that server. Labels that are not on the list, and visits without a label,
-are refused. Reopening a link returns to the same seat. If you issue more labels than
-`participants` (the number of seats), seats fill in order of arrival and later visitors are told
-that the study is full.
-
-## Serving participants from outside
-
-With `public_url` set, `up` writes `run_dir/Caddyfile` for [Caddy](https://caddyserver.com/). The
-desk sets a cookie (`fanout_inst=k`) and Caddy routes each request to that oTree server, so
-participants see a single address from start to finish.
-
-- A domain name is not required. With `public_url = "https://<IP address>"`, Caddy (2.10 or later,
-  from the official repository) obtains a short-lived Let's Encrypt certificate for the IP address.
-  The address must be a fixed one, and ports 80 and 443 must be open.
-- The overview (`/desk`) asks for a password: user `admin`, password `admin_password` in
-  `run_dir/state.json`. Clicking a server number there opens that server's oTree admin pages.
-- `deploy/setup_ubuntu.sh N` prepares a fresh Ubuntu server for N oTree servers.
-
-## Things to know
-
-- `up` initializes every database (`otree resetdb`). Point `database_url` at dedicated, empty
-  databases, and never run `up` again while a study's data is still only on the server. If
-  `settings.py` hard-codes `DATABASE_URL`, the copy sets it back to the configured value, and the
-  target is checked before anything is initialized.
-- Raise the open-file limit before starting (`ulimit -n 65536`). The default of 1,024 is not enough
-  for a few hundred participants on one oTree server.
-- Studies with page timeouts (`timeout_seconds`) need PostgreSQL. With SQLite, oTree's automatic
-  submission on timeout fails on database locks.
-- Grouping by arrival time (`group_by_arrival_time`) only matches people on the same oTree server.
-  Splitting one condition over many servers makes people wait longer for a group, and leaves more
-  people without one. Measure with one server per condition first, and split only if needed.
-- If `settings.py` hard-codes `DEBUG = True`, the copy makes it follow `OTREE_PRODUCTION` again.
-  Otherwise participants would see oTree's debug panel.
-- Caddy does not reuse connections to oTree (`keepalive off`). oTree closes idle connections after
-  five seconds, and a reused connection occasionally fails with a 502.
-- "Finished" on the overview counts everyone who reached the last page, including people moved
-  there by a timeout. Count completions for analysis from the data.
-- `state.json` holds the admin password and the REST key (readable by the owner only).
-
-## Load test
-
-In one test, seven conditions with 320 participants each ran on one 16-vCPU server over HTTPS:
-2,232 bots arriving within a minute and playing at human speed, plus real browsers. There were no
-failed requests in about 159,000; the median response time was 0.10 s and the slowest request took
-2.4 s. One oTree server used up to about three quarters of one core. Your numbers will depend on
-your app, so run the bots against your own study before recruiting.
-
-![Response times in the load test: median 0.10 s, 95th percentile 0.55 s, 99th percentile 1.03 s, slowest 2.43 s](docs/response_time.png)
-
-`bots.py` needs two extra packages (`pip install httpx websockets`) and is written for `example_project`. For your own app you will need bots that follow your
-pages; `bots.py` is a starting point (it shows how to wait on oTree's wait pages over a websocket).
+| `fanout.py` | the commands `up`, `status`, `export`, `down` |
+| `desk.py` | the front desk (assigns participants to servers) and the overview page |
+| `deploy/setup_ubuntu.sh` | one-time server setup |
+| `fanout.toml` | example config for the bundled example |
+| `example_project/` | a small public goods game for trying things out |
+| `bots.py`, `check_example.py` | simulated participants and a data check for the example |
 
 ## License and citation
 
