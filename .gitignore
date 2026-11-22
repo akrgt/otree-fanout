@@ -1,0 +1,6 @@
+local/
+_trash*/
+__pycache__/
+*.pyc
+.DS_Store
+db.sqlite3

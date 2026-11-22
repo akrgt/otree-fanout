@@ -1,0 +1,334 @@
+"""otree-fanout: run N independent oTree servers side by side as one study.
+
+oTree itself is not modified. Each oTree server (its own process and its own database) runs one
+session, and a small front desk sends each participant to one of them.
+
+  python fanout.py up     fanout.toml   # start N oTree servers and the front desk
+  python fanout.py status fanout.toml   # head counts
+  python fanout.py export fanout.toml   # merge every server's export into one CSV
+  python fanout.py down   fanout.toml   # stop everything
+
+Keep run_dir outside synced folders (Dropbox etc.).
+"""
+import csv
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SKIP = shutil.ignore_patterns('db.sqlite3', '__pycache__', '_trash*', '*.pyc', '.git')
+# Text shown to participants by the front desk. Override any of them in the [messages] table of the config.
+MESSAGES = dict(
+    full='This study has reached its number of participants.',
+    invalid='This link cannot be used. Please open the link you were given, exactly as it is.',
+    reopen='Please open the link you were given again. You will continue from where you left off.',
+)
+
+
+def load(path):
+    cfg = tomllib.loads(Path(path).read_text(encoding='utf-8'))
+    cfg['run_dir'] = Path(os.path.expanduser(cfg['run_dir']))
+    cfg['project'] = (Path(path).resolve().parent / os.path.expanduser(cfg['project'])).resolve()
+    cfg.setdefault('host', '127.0.0.1')
+    cfg.setdefault('desk_port', 8100)
+    cfg.setdefault('base_port', 8101)
+    cfg.setdefault('room', 'main')
+    cfg.setdefault('otree', 'otree')
+    cfg['messages'] = {**MESSAGES, **cfg.get('messages', {})}
+    if cfg.get('labels'):
+        cfg.setdefault('labels_per_instance', 1000)
+        if '{k}' not in cfg['labels'] or '{n' not in cfg['labels']:
+            sys.exit('labels must contain {k} (the oTree number) and {n} (a running number; {n:04d} sets the width)')
+    cfg['otree'] = os.path.expanduser(cfg['otree'])
+    if cfg.get('database_url'):  # environment variables such as ${FANOUT_DB_PASSWORD} keep the password out of the file
+        cfg['database_url'] = os.path.expandvars(cfg['database_url'])
+        if '${' in cfg['database_url']:
+            sys.exit('database_url refers to an environment variable that is not set')
+    return cfg
+
+
+def state_path(cfg):
+    return cfg['run_dir'] / 'state.json'
+
+
+def read_state(cfg):
+    return json.loads(state_path(cfg).read_text())
+
+
+def http(url, key=None, data=None, timeout=120):
+    headers = {'Content-Type': 'application/json'}
+    if key:
+        headers['otree-rest-key'] = key
+    body = json.dumps(data).encode() if data is not None else None
+    req = urllib.request.Request(url, data=body, headers=headers, method='POST' if body else 'GET')
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def check_db_target(cfg, d, env, k):
+    """Before resetdb, confirm that the database the copied settings.py ends up with is the intended one."""
+    py = Path(shutil.which(cfg['otree']) or cfg['otree']).resolve().parent / 'python'
+    code = "import sys; sys.argv=['otree','prodserver']; import settings, os; print(os.environ.get('DATABASE_URL',''))"
+    got = subprocess.run([str(py), '-c', code], cwd=d, env=env, capture_output=True, text=True)
+    want = env.get('FANOUT_DATABASE_URL', '')
+    if got.returncode != 0 or (got.stdout.strip().splitlines() or [''])[-1] != want:
+        sys.exit(f'oTree {k}: after loading settings.py the database is not the configured one; resetdb was not run\n'
+                 f'{got.stderr[-500:]}')
+
+
+def caddyfile(cfg, instances):
+    """Config for the public entrance (Caddy). It reads the cookie fanout_inst=k set by the front desk
+    and passes the request to that oTree server."""
+    url = cfg['public_url'].rstrip('/')
+    # An http:// address is served on plain HTTP without a certificate
+    domain = url if url.startswith('http://') else url.split('://', 1)[-1]
+    desk = f"{cfg['host']}:{cfg['desk_port']}"
+    head = []
+    if re.fullmatch(r'\d+\.\d+\.\d+\.\d+', domain):
+        # https://<IP address>: get a certificate without a domain name (Let's Encrypt short-lived
+        # certificates, Caddy 2.10+). Browsers send no SNI when connecting by IP, so make this
+        # certificate the one used when no name is given.
+        head = ['{', f'    default_sni {domain}', '    cert_issuer acme {', '        profile shortlived', '    }', '}', '']
+    out = head + [f'{domain} {{', '    encode gzip', '    @desk path /join /desk /desk/* /status.json',
+           f'    handle @desk {{\n        reverse_proxy {desk}\n    }}',
+           # A room URL (/room/...) goes to the front desk first, which picks the oTree server. Only the
+           # request the desk redirects to (it carries welcome_page_ok=1) is passed on to oTree.
+           '    @entry {\n        path /room/*\n        not query welcome_page_ok=1\n    }',
+           f'    handle @entry {{\n        reverse_proxy {desk}\n    }}']
+    for i in instances:
+        k = i['k']
+        out += [f'    @i{k} header_regexp i{k} Cookie (^|;\\s*)fanout_inst={k}(;|$)',
+                # keepalive off: oTree (uvicorn) closes idle connections after 5 seconds. If Caddy reuses one
+                # at that moment for a POST, the participant gets a 502 and is stuck (observed under load).
+                f"    handle @i{k} {{\n        reverse_proxy {cfg['host']}:{i['port']} {{\n            transport http {{\n"
+                f"                keepalive off\n            }}\n        }}\n    }}"]
+    out += [f'    handle {{\n        reverse_proxy {desk}\n    }}', '}', '']
+    return '\n'.join(out)
+
+
+def up(cfg):
+    run = cfg['run_dir']
+    if state_path(cfg).exists() and any(alive(i['pgid']) for i in read_state(cfg)['instances']):
+        sys.exit('Already running. Run "down" first.')
+    if run.exists():  # never delete the previous run; move it aside
+        old = run.with_name(run.name + time.strftime('_old_%Y%m%d_%H%M%S'))
+        run.rename(old)
+        print(f'Previous run folder moved to: {old}')
+    run.mkdir(parents=True)
+    key, pw = secrets.token_urlsafe(24), secrets.token_urlsafe(12)
+    instances = []
+    for k, spec in enumerate(cfg['instance'], start=1):
+        d = run / f'inst{k}'
+        shutil.copytree(cfg['project'], d, ignore=SKIP)
+        for t in d.rglob('*.html'):
+            # A template that has blank lines before {% extends %} makes oTree add a second extends,
+            # and the page is rendered twice. Strip the leading whitespace in the copy.
+            text = t.read_text(encoding='utf-8')
+            if text != text.lstrip() and text.lstrip().startswith('{% extends'):
+                t.write_text(text.lstrip(), encoding='utf-8')
+                if k == 1:
+                    print(f'Removed leading blank lines (in the copy only): {t.relative_to(d)}')
+        port = cfg['base_port'] + k - 1
+        env = dict(os.environ, PORT=str(port), OTREE_PRODUCTION='1', OTREE_AUTH_LEVEL='STUDY',
+                   OTREE_ADMIN_PASSWORD=pw, OTREE_REST_KEY=key, OTREE_SECRET_KEY=secrets.token_urlsafe(24),
+                   PYTHONUNBUFFERED='1')
+        # prodserver starts its timeout worker by the name "otree". Put this otree first on PATH,
+        # or an oTree from another environment may end up running as the worker.
+        otree_bin = shutil.which(cfg['otree']) or cfg['otree']
+        env['PATH'] = str(Path(otree_bin).resolve().parent) + os.pathsep + env.get('PATH', '')
+        db_url = cfg.get('database_url')
+        if db_url:
+            env['DATABASE_URL'] = db_url.format(k=k)
+        else:
+            env.pop('DATABASE_URL', None)
+        # Room: {k} in the name gives each oTree server its own room (room{k} -> room1, room2, ...).
+        # With "labels", write this server's list of labels so that oTree also rejects labels not on it.
+        room = cfg['room'].format(k=k)
+        room_def = f'dict(name={room!r}, display_name={room!r})'
+        label_file = None
+        if cfg.get('labels'):
+            (d / '_rooms').mkdir(exist_ok=True)
+            label_file = d / '_rooms' / f'{room}.txt'
+            label_file.write_text('\n'.join(cfg['labels'].format(k=k, n=n)
+                                            for n in range(1, cfg['labels_per_instance'] + 1)) + '\n')
+            room_def = (f'dict(name={room!r}, display_name={room!r}, '
+                        f"participant_label_file={'_rooms/' + room + '.txt'!r})")
+        # Lines appended to the copied settings.py (the original project is never changed).
+        # If settings.py hard-codes DATABASE_URL, resetdb would wipe some other database, so set it back last.
+        with open(d / 'settings.py', 'a', encoding='utf-8') as f:
+            f.write('\n\n# ---- lines added by otree-fanout (not in the original) ----\n'
+                    'import os as _fanout_os\n'
+                    "if _fanout_os.environ.get('FANOUT_DATABASE_URL'):\n"
+                    "    _fanout_os.environ['DATABASE_URL'] = _fanout_os.environ['FANOUT_DATABASE_URL']\n"
+                    'else:\n'
+                    "    _fanout_os.environ.pop('DATABASE_URL', None)\n"
+                    f"ROOMS = [{room_def}]\n"
+                    # A hard-coded DEBUG = True would show oTree's debug panel to participants
+                    "DEBUG = _fanout_os.environ.get('OTREE_PRODUCTION') in [None, '', '0']\n")
+        env['FANOUT_DATABASE_URL'] = env.get('DATABASE_URL', '')
+        check_db_target(cfg, d, env, k)
+        subprocess.run([cfg['otree'], 'resetdb', '--noinput'], cwd=d, env=env, check=True,
+                       stdout=subprocess.DEVNULL)
+        log = open(d / 'server.log', 'w')
+        p = subprocess.Popen([cfg['otree'], 'prodserver', f"{cfg['host']}:{port}"], cwd=d, env=env,
+                             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        instances.append(dict(k=k, port=port, pgid=p.pid, dir=str(d), db_url=env.get('DATABASE_URL'),
+                              session_config=spec['session_config'], n=spec['participants'],
+                              url=f"http://{cfg['host']}:{port}", room=room,
+                              label_file=str(label_file) if label_file else ''))
+    state = dict(rest_key=key, admin_password=pw, room=cfg['room'], instances=instances,
+                 route='label' if cfg.get('labels') else 'order', messages=cfg['messages'],
+                 desk_url=f"http://{cfg['host']}:{cfg['desk_port']}", public_url=cfg.get('public_url', ''))
+    if cfg.get('public_url'):
+        (run / 'Caddyfile').write_text(caddyfile(cfg, instances), encoding='utf-8')
+    state_path(cfg).write_text(json.dumps(state, indent=1))
+    state_path(cfg).chmod(0o600)
+
+    for i in instances:  # wait for each server, then create its session
+        for _ in range(60):
+            try:
+                http(i['url'] + '/api/otree_version', key, timeout=3)
+                break
+            except (urllib.error.URLError, ConnectionError, OSError):
+                time.sleep(0.5)
+        else:
+            sys.exit(f"oTree {i['k']} did not start. See {i['dir']}/server.log")
+        r = json.loads(http(i['url'] + '/api/sessions', key, dict(
+            session_config_name=i['session_config'], num_participants=i['n'], room_name=i['room'])))
+        i['session_code'] = r['code']
+        print(f"oTree {i['k']}: {i['url']}  {i['session_config']}  {i['n']} participants  session {r['code']}")
+    state_path(cfg).write_text(json.dumps(state, indent=1))
+
+    log = open(run / 'desk.log', 'w')
+    p = subprocess.Popen([sys.executable, str(HERE / 'desk.py'), str(state_path(cfg)), cfg['host'],
+                          str(cfg['desk_port'])], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    state['desk_pgid'] = p.pid
+    state_path(cfg).write_text(json.dumps(state, indent=1))
+    base = (cfg.get('public_url') or state['desk_url']).rstrip('/')
+    if cfg.get('labels'):
+        first = instances[0]
+        print(f"\nEntrance:  personal links of the form {base}/room/{first['room']}"
+              f"?participant_label={cfg['labels'].format(k=1, n=1)}"
+              f"  ({cfg['labels_per_instance']} labels per oTree; the label decides the oTree)")
+    else:
+        print(f"\nEntrance:  {base}/join   (?participant_label=<label> may be added)")
+    print(f"Overview:  {base}/desk")
+    if cfg.get('public_url'):
+        print(f"Caddy config: {run / 'Caddyfile'}")
+    print(f"Admin password and REST key: {state_path(cfg)} (user admin / admin_password)")
+
+
+def down(cfg):
+    st = read_state(cfg)
+    pgids = [i['pgid'] for i in st['instances']] + ([st['desk_pgid']] if st.get('desk_pgid') else [])
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for g in pgids:
+            if alive(g):
+                os.killpg(g, sig)
+        time.sleep(2)
+    print('Stopped:', len(pgids), 'processes')
+
+
+PARTICIPANT_SQL = ('select label, code, visited, _index_in_pages, _max_page_index, _current_app_name, '
+                   '_current_page_name, _round_number, is_on_wait_page, _last_request_timestamp '
+                   'from otree_participant')
+
+
+def read_participants(inst):
+    """Read one oTree server's participant table directly and read-only (does not go through oTree's global lock)."""
+    cols = ['label', 'code', 'visited', 'index', 'max_index', 'app', 'page', 'round', 'waiting', 'last']
+    if inst.get('db_url'):
+        import sqlalchemy
+        eng = sqlalchemy.create_engine(inst['db_url'])
+        with eng.connect() as c:
+            rows = c.execute(sqlalchemy.text(PARTICIPANT_SQL)).fetchall()
+        eng.dispose()
+    else:
+        con = sqlite3.connect(f"file:{inst['dir']}/db.sqlite3?mode=ro", uri=True, timeout=2)
+        try:
+            rows = con.execute(PARTICIPANT_SQL).fetchall()
+        finally:
+            con.close()
+    return [dict(zip(cols, r)) for r in rows]
+
+
+def summarize(inst, stale_after=90):
+    now = time.time()
+    ps = read_participants(inst)
+    s = dict(k=inst['k'], session_config=inst['session_config'], slots=len(ps), started=0, finished=0,
+             waiting=0, playing=0, stale=0, pages={})
+    for p in ps:
+        if not p['visited']:
+            continue
+        s['started'] += 1
+        if p['index'] >= p['max_index']:
+            s['finished'] += 1
+            continue
+        if p['last'] and now - p['last'] > stale_after:
+            s['stale'] += 1
+        elif p['waiting']:
+            s['waiting'] += 1
+        else:
+            s['playing'] += 1
+        name = f"{p['app']}/{p['page']}"
+        s['pages'][name] = s['pages'].get(name, 0) + 1
+    return s
+
+
+def status(cfg):
+    st = read_state(cfg)
+    print(f"{'oTree':>5} {'config':<24} {'slots':>5} {'started':>7} {'active':>6} {'waiting':>7} {'idle':>5} "
+          f"{'finished':>8}  up")
+    for i in st['instances']:
+        s = summarize(i)
+        print(f"{s['k']:>5} {s['session_config']:<24} {s['slots']:>5} {s['started']:>7} {s['playing']:>6} "
+              f"{s['waiting']:>7} {s['stale']:>5} {s['finished']:>8}  {'yes' if alive(i['pgid']) else 'NO'}")
+
+
+def export(cfg):
+    st = read_state(cfg)
+    out_dir = cfg['run_dir'] / 'export'
+    out_dir.mkdir(exist_ok=True)
+    rows, cols = [], ['fanout_instance', 'fanout_session_config']
+    for i in st['instances']:
+        text = http(i['url'] + '/api/export_wide', st['rest_key']).decode('utf-8-sig')
+        (out_dir / f"inst{i['k']}_wide.csv").write_text(text, encoding='utf-8')
+        reader = csv.DictReader(io.StringIO(text))
+        for c in reader.fieldnames or []:
+            if c not in cols:
+                cols.append(c)
+        for r in reader:
+            r['fanout_instance'], r['fanout_session_config'] = i['k'], i['session_config']
+            rows.append(r)
+    out = out_dir / 'all_wide.csv'
+    with open(out, 'w', newline='', encoding='utf-8') as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        w.writerows(rows)
+    print(f"{len(st['instances'])} oTree servers, {len(rows)} rows -> {out}")
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 3 or sys.argv[1] not in ('up', 'down', 'status', 'export'):
+        sys.exit(__doc__)
+    {'up': up, 'down': down, 'status': status, 'export': export}[sys.argv[1]](load(sys.argv[2]))

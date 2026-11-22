@@ -1,0 +1,26 @@
+# Example config: two oTree servers, two conditions, for a first try on your own machine
+project = "example_project"          # the oTree project (relative to this file)
+run_dir = "~/otree_run/fanout_run"   # working folder (keep it outside synced folders such as Dropbox)
+otree = "otree"                      # the otree command (an absolute path into a virtualenv is safest)
+host = "127.0.0.1"
+desk_port = 8100                     # front desk and overview
+base_port = 8101                     # oTree servers use 8101, 8102, ...
+room = "main"
+# database_url = "postgresql://USER:${FANOUT_DB_PASSWORD}@localhost/fanout_{k}"   # omit to use one SQLite file per server
+# public_url = "https://exp.example.org"    # set this to serve participants from outside (see README)
+
+# Participants are dealt out one by one in this order. List the conditions in turn;
+# put a second server for the same condition after all the first ones.
+[[instance]]
+session_config = "pgg_low"
+participants = 8
+
+[[instance]]
+session_config = "pgg_high"
+participants = 8
+
+# Text shown to participants by the front desk (optional)
+# [messages]
+# full = "This study has reached its number of participants."
+# invalid = "This link cannot be used. Please open the link you were given, exactly as it is."
+# reopen = "Please open the link you were given again. You will continue from where you left off."
