@@ -11,9 +11,34 @@ for each condition (or several per condition), each with its own database, and p
 one overview page and one merged export in front of them. Groups are always formed inside a single
 oTree server, so your app code does not change.
 
+![One entrance in front of several independent oTree servers, each with its own database](docs/architecture.png)
+
 - Requires oTree 6.0 (tested with 6.0.14), Python 3.11+ and PostgreSQL
 - oTree is not patched. Your project is not edited either: `up` works on a copy, and appends a few
   lines to the copy's `settings.py`
+
+## How it works
+
+**Why one oTree server is not enough.** oTree serves page requests and websocket messages under a
+single lock in a single process, so one oTree server uses one CPU core no matter how many the
+machine has. Running several processes for the same session does not work for group tasks: the
+"everyone has arrived" signal of a wait page only reaches participants in the same process.
+
+**What otree-fanout does instead.** Each condition gets its own oTree server and its own database.
+A group never spans two servers, so wait pages and grouping by arrival time work exactly as they do
+in a single oTree. With seven conditions, seven cores are in use instead of one.
+
+**How a participant reaches the right server.** Everyone opens the same address. On the first visit
+the front desk picks a server (the next one in turn, or the one named by the participant's label),
+remembers the choice, and sets a cookie. From then on the public entrance reads the cookie and
+passes every request and websocket of that participant straight to that oTree server. Someone who
+reopens the link gets the same seat.
+
+![The front desk sets a cookie on the first visit; afterwards the entrance routes by that cookie](docs/routing.png)
+
+**What happens to your project.** `up` copies the project into the working folder and starts the
+servers from the copy. The copy's `settings.py` gets a few lines appended (database address, rooms,
+debug setting); the original is left untouched.
 
 ## Files
 
@@ -122,6 +147,8 @@ In one test, seven conditions with 320 participants each ran on one 16-vCPU serv
 failed requests in about 159,000; the median response time was 0.10 s and the slowest request took
 2.4 s. One oTree server used up to about three quarters of one core. Your numbers will depend on
 your app, so run the bots against your own study before recruiting.
+
+![Response times in the load test: median 0.10 s, 95th percentile 0.55 s, 99th percentile 1.03 s, slowest 2.43 s](docs/response_time.png)
 
 `bots.py` needs two extra packages (`pip install httpx websockets`) and is written for `example_project`. For your own app you will need bots that follow your
 pages; `bots.py` is a starting point (it shows how to wait on oTree's wait pages over a websocket).
