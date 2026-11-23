@@ -14,6 +14,7 @@ Keep run_dir outside synced folders (Dropbox etc.).
 """
 import csv
 import io
+import html
 import json
 import os
 import re
@@ -39,7 +40,13 @@ MESSAGES = dict(
     full='This study has reached its number of participants.',
     invalid='This link cannot be used. Please open the link you were given, exactly as it is.',
     reopen='Please open the link you were given again. You will continue from where you left off.',
+    down='The server is restarting. Please keep this page open; it will continue by itself in a few seconds.',
 )
+# While a server is down, the entrance holds each request this long and keeps trying to connect, so a
+# restart of a few seconds looks like a slow page. Requests that still fail get the "down" page.
+HOLD = '''            lb_try_duration 10s
+            lb_try_interval 250ms
+'''
 
 
 def load(path):
@@ -101,6 +108,26 @@ def check_db_target(cfg, d, env, k):
                  f'{got.stderr[-500:]}')
 
 
+def down_page(cfg):
+    """Caddy directives for the page shown when a server does not answer. The page opens the same address
+    again after 5 seconds with a GET, so a form that was being sent is never sent twice."""
+    msg = html.escape(cfg['messages']['down']).replace('{', '&#123;').replace('}', '&#125;')
+    return '\n'.join([
+        '    handle_errors {',
+        '        @down expression `{err.status_code} in [502, 503, 504]`',
+        '        handle @down {',
+        '            header Content-Type "text/html; charset=utf-8"',
+        '            header Cache-Control no-store',
+        '            respond <<HTML',
+        '<!doctype html><html><head><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        '<meta http-equiv="refresh" content="5;url={http.request.orig_uri}"></head>',
+        f'<body style="font-family:sans-serif;margin:3em auto;max-width:32em;padding:0 1em;font-size:1.2em"><p>{msg}</p></body></html>',
+        'HTML {err.status_code}',
+        '        }',
+        '    }'])
+
+
 def caddyfile(cfg, instances):
     """Config for the public entrance (Caddy). It reads the cookie fanout_inst=k set by the front desk
     and passes the request to that oTree server."""
@@ -115,19 +142,19 @@ def caddyfile(cfg, instances):
         # certificate the one used when no name is given.
         head = ['{', f'    default_sni {domain}', '    cert_issuer acme {', '        profile shortlived', '    }', '}', '']
     out = head + [f'{domain} {{', '    encode gzip', '    @desk path /join /desk /desk/* /status.json',
-           f'    handle @desk {{\n        reverse_proxy {desk}\n    }}',
+           f'    handle @desk {{\n        reverse_proxy {desk} {{\n{HOLD}        }}\n    }}',
            # A room URL (/room/...) goes to the front desk first, which picks the oTree server. Only the
            # request the desk redirects to (it carries welcome_page_ok=1) is passed on to oTree.
            '    @entry {\n        path /room/*\n        not query welcome_page_ok=1\n    }',
-           f'    handle @entry {{\n        reverse_proxy {desk}\n    }}']
+           f'    handle @entry {{\n        reverse_proxy {desk} {{\n{HOLD}        }}\n    }}']
     for i in instances:
         k = i['k']
         out += [f'    @i{k} header_regexp i{k} Cookie (^|;\\s*)fanout_inst={k}(;|$)',
                 # keepalive off: oTree (uvicorn) closes idle connections after 5 seconds. If Caddy reuses one
                 # at that moment for a POST, the participant gets a 502 and is stuck (observed under load).
-                f"    handle @i{k} {{\n        reverse_proxy {cfg['host']}:{i['port']} {{\n            transport http {{\n"
+                f"    handle @i{k} {{\n        reverse_proxy {cfg['host']}:{i['port']} {{\n{HOLD}            transport http {{\n"
                 f"                keepalive off\n            }}\n        }}\n    }}"]
-    out += [f'    handle {{\n        reverse_proxy {desk}\n    }}', '}', '']
+    out += [f'    handle {{\n        reverse_proxy {desk} {{\n{HOLD}        }}\n    }}', down_page(cfg), '}', '']
     return '\n'.join(out)
 
 

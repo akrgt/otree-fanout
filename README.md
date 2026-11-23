@@ -166,6 +166,7 @@ participants = 240
 full = "This study has reached its number of participants."
 invalid = "This link cannot be used. Please open the link you were given, exactly as it is."
 reopen = "Please open the link you were given again. You will continue from where you left off."
+down = "The server is restarting. Please keep this page open; it will continue by itself in a few seconds."
 ```
 
 `public_url` may be a domain name or a bare IP address. With an IP address, Caddy (version 2.10 or
@@ -225,7 +226,7 @@ their oTree server. The participant sees one address from start to finish.
   submissions on `timeout_seconds` fail when many happen at once.
 - **"Finished" on the overview** counts everyone who reached the last page, including people moved
   there by timeouts. Count completions for your analysis from the data.
-- **If an oTree server dies.** Its participants see an error page until it is back; other servers go
+- **If an oTree server dies.** Its participants see a "restarting" notice until it is back; other servers go
   on. `fanout.py revive` restarts whatever no longer answers, on the same database, so participants
   continue where they were after reloading the page. `fanout.py watch` does this automatically
   within seconds (see [Keeping servers alive](#keeping-servers-alive)). PostgreSQL only. After a
@@ -253,9 +254,16 @@ set `notify = "your-command"` in the config; the message is passed to it as the 
 In one test with 168 simulated participants in seven conditions, oTree servers were killed 15 times
 (one every 45 seconds, at all stages of the study) and the front desk twice. Each was answering
 again within four seconds of being killed; every participant who reloaded the page continued, all
-groups finished or ended as the app intends, and the data had no inconsistencies. Limits: requests
-made during those seconds fail (the participant must reload), and a page timeout that falls due
-while the server is down is not submitted by oTree afterwards.
+groups finished or ended as the app intends, and the data had no inconsistencies.
+
+While a server is down, the entrance (Caddy) holds each request for up to ten seconds and passes it
+on as soon as the server answers again, so a restart of a few seconds looks like a slow page and
+forms sent during it are not lost. If the server is still down after ten seconds, the participant
+sees a short notice (the `down` text under `[messages]`) that opens the same page again every five
+seconds. Limits: a request that the server was already working on when it died still fails; the
+participant then sees the notice and continues from the current page (in a repeat of the test above,
+25 of about 11,000 requests, against 56 without the holding). A page timeout that falls due while
+the server is down is not submitted by oTree afterwards.
 
 ## Load test
 

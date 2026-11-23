@@ -24,3 +24,4 @@ participants = 8
 # full = "This study has reached its number of participants."
 # invalid = "This link cannot be used. Please open the link you were given, exactly as it is."
 # reopen = "Please open the link you were given again. You will continue from where you left off."
+# down = "The server is restarting. Please keep this page open; it will continue by itself in a few seconds."
