@@ -297,18 +297,25 @@ forms sent during it are not lost. If the server is still down after ten seconds
 sees a short notice (the `down` text under `[messages]`) that opens the same page again every five
 seconds. Limits: a request that the server was already working on when it died still fails; the
 participant then sees the notice and continues from the current page (in a repeat of the test above,
-25 of about 11,000 requests, against 56 without the holding). A page timeout that falls due while
+25 of about 11,000 requests, against 56 without the holding; both numbers are from Caddy 2.10.2, which,
+as described below, also fails the POSTs sent during the outage). A page timeout that falls due while
 the server is down is not submitted by oTree afterwards.
 
 **Mind the Caddy version.** Holding a form submission (POST) that arrives while the server is down
 was verified with Caddy 2.11.9. With Caddy 2.10.2, GET requests were held and delivered, but every
 POST sent during the outage failed with 502 the moment the server was back (log: `ContentLength=29
 with Body length 0`); the participant then sees the notice, the same page opens again, and the input
-has to be entered again. In a test with eight real browsers, in which oTree was killed eight times at
-the moment somebody was on the grouping wait page, the results wait page, a timed task and the
-contribution page, all eight finished ten rounds without reloading or re-entering anything with
-2.11.9; with 2.10.2 only one did (the simulated participants do not enter a value twice). Which
-version fixed this was not looked up.
+has to be entered again. The measurement: GET and POST requests are sent through the entrance every 0.25 seconds while
+oTree is killed and revived (three to five seconds). With 2.11.9 every POST sent during the outage
+was delivered, over http (HTTP/1.1) and over https (`tls internal`, HTTP/2); over http the one
+request sent at the instant of the kill failed in some runs. HTTP/3 was not measured.
+
+In a test with eight real browsers (four on each of two oTree servers) playing ten rounds while
+oTree was killed eight times, all eight finished without reloading or re-entering anything with
+2.11.9. At the moments of the kills the browsers were on a timed task (twice all four), the grouping
+wait page (once, one browser), the results wait page (once, one browser) and the contribution page
+(twice, one browser each). With 2.10.2 only one finished (the simulated participants do not enter a
+value twice). Which version fixed this was not looked up.
 
 ### Coming back by itself after a reboot
 
