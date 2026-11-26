@@ -66,6 +66,10 @@ def load(path):
         if '{k}' not in cfg['labels'] or '{n' not in cfg['labels']:
             sys.exit('labels must contain {k} (the oTree number) and {n} (a running number; {n:04d} sets the width)')
     cfg['otree'] = os.path.expanduser(cfg['otree'])
+    if cfg.get('admin_password'):
+        cfg['admin_password'] = os.path.expandvars(cfg['admin_password'])
+        if '${' in cfg['admin_password'] or len(cfg['admin_password']) < 8:
+            sys.exit('admin_password: the environment variable is not set, or the password is shorter than 8 characters')
     if cfg.get('database_url'):  # environment variables such as ${FANOUT_DB_PASSWORD} keep the password out of the file
         cfg['database_url'] = os.path.expandvars(cfg['database_url'])
         if '${' in cfg['database_url']:
@@ -190,7 +194,8 @@ def up(cfg):
         run.rename(old)
         print(f'Previous run folder moved to: {old}')
     run.mkdir(parents=True)
-    key, pw = secrets.token_urlsafe(24), secrets.token_urlsafe(12)
+    # A new admin password for every run, unless the config fixes one (admin_password = "${FANOUT_ADMIN_PASSWORD}")
+    key, pw = secrets.token_urlsafe(24), cfg.get('admin_password') or secrets.token_urlsafe(12)
     instances = []
     for k, spec in enumerate(cfg['instance'], start=1):
         d = run / f'inst{k}'

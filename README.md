@@ -240,6 +240,7 @@ their oTree server. The participant sees one address from start to finish.
 - **Old run folders are kept.** Each `up` renames the previous `run_dir` to `<run_dir>_old_<time>`
   (logs, exports and the password file of that run). The PostgreSQL databases are not kept: they are erased.
 - **Keep `state.json` private.** It holds the admin password and oTree's REST key.
+- **The admin password changes with every `up`.** To keep one password, set `admin_password = "${FANOUT_ADMIN_PASSWORD}"` in the config and define that environment variable before `up` (at least 8 characters; do not write the password itself into a file you share).
 - If `settings.py` sets `DATABASE_URL` itself, the copy overrides it with the configured value, and
   `up` checks where each server is really connected before erasing anything.
 
