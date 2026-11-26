@@ -14,8 +14,10 @@ Keep run_dir outside synced folders (Dropbox etc.).
 """
 import csv
 import io
+import base64
 import html
 import json
+import pickle
 import os
 import re
 import resource
@@ -106,6 +108,27 @@ def check_db_target(cfg, d, env, k):
     if got.returncode != 0 or (got.stdout.strip().splitlines() or [''])[-1] != want:
         sys.exit(f'oTree {k}: after loading settings.py the database is not the configured one; resetdb was not run\n'
                  f'{got.stderr[-500:]}')
+
+
+def add_report_tab(cfg, d, env, name):
+    """Add a "Report" tab to this server's admin pages that shows the overview of all servers (/desk).
+    oTree shows the tab when an app has admin_report.html; the file goes into the copy only, into the first
+    app of the session config, and only if that app has no report of its own."""
+    py = Path(shutil.which(cfg['otree']) or cfg['otree']).resolve().parent / 'python'
+    code = ("import sys; name = sys.argv[1]; sys.argv = ['otree', 'prodserver']; import settings; "
+            "print([c for c in settings.SESSION_CONFIGS if c['name'] == name][0]['app_sequence'][0])")
+    got = subprocess.run([str(py), '-c', code, name], cwd=d, env=env, capture_output=True, text=True)
+    app = (got.stdout.strip().splitlines() or [''])[-1]
+    if got.returncode != 0 or not (d / app).is_dir() or not app:
+        return False
+    if (d / app / 'admin_report.html').exists() or (d / app / 'AdminReport.html').exists():
+        return False
+    src = '/desk' if cfg.get('public_url') else f"http://{cfg['host']}:{cfg['desk_port']}/desk"
+    (d / app / 'admin_report.html').write_text(
+        f'<p><a href="{src}" target="_top">Open the overview of all servers in its own page</a></p>\n'
+        f'<iframe src="{src}" style="width:100%;height:80vh;border:1px solid #ddd;border-radius:8px"></iframe>\n',
+        encoding='utf-8')
+    return True
 
 
 def down_page(cfg):
@@ -222,6 +245,7 @@ def up(cfg):
                     "DEBUG = _fanout_os.environ.get('OTREE_PRODUCTION') in [None, '', '0']\n")
         env['FANOUT_DATABASE_URL'] = env.get('DATABASE_URL', '')
         check_db_target(cfg, d, env, k)
+        add_report_tab(cfg, d, env, spec['session_config'])
         subprocess.run([cfg['otree'], 'resetdb', '--noinput'], cwd=d, env=env, check=True,
                        stdout=subprocess.DEVNULL)
         log = open(d / 'server.log', 'w')
@@ -233,6 +257,7 @@ def up(cfg):
                               label_file=str(label_file) if label_file else ''))
     state = dict(rest_key=key, admin_password=pw, room=cfg['room'], instances=instances,
                  route='label' if cfg.get('labels') else 'order', messages=cfg['messages'],
+                 dashboard=cfg.get('dashboard', {}),
                  desk_url=f"http://{cfg['host']}:{cfg['desk_port']}", public_url=cfg.get('public_url', ''))
     if cfg.get('public_url'):
         (run / 'Caddyfile').write_text(caddyfile(cfg, instances), encoding='utf-8')
@@ -469,13 +494,13 @@ def down(cfg):
 
 
 PARTICIPANT_SQL = ('select label, code, visited, _index_in_pages, _max_page_index, _current_app_name, '
-                   '_current_page_name, _round_number, is_on_wait_page, _last_request_timestamp '
+                   '_current_page_name, _round_number, is_on_wait_page, _last_request_timestamp, _vars '
                    'from otree_participant')
 
 
 def read_participants(inst):
     """Read one oTree server's participant table directly and read-only (does not go through oTree's global lock)."""
-    cols = ['label', 'code', 'visited', 'index', 'max_index', 'app', 'page', 'round', 'waiting', 'last']
+    cols = ['label', 'code', 'visited', 'index', 'max_index', 'app', 'page', 'round', 'waiting', 'last', 'vars']
     if inst.get('db_url'):
         import sqlalchemy
         eng = sqlalchemy.create_engine(inst['db_url'])
@@ -491,15 +516,31 @@ def read_participants(inst):
     return [dict(zip(cols, r)) for r in rows]
 
 
-def summarize(inst, stale_after=90):
+def participant_vars(raw):
+    """participant.vars as oTree stores it (a pickle written by oTree itself, base64 text)."""
+    try:
+        return pickle.loads(base64.b64decode(raw)) if raw else {}
+    except Exception:
+        return {}
+
+
+def summarize(inst, stale_after=90, count=None):
+    """Head counts for one oTree server. count = {title: 'key' or 'key=value'} also counts the participants
+    whose participant.vars[key] is true (or equals value); see [dashboard.count] in the config."""
     now = time.time()
     ps = read_participants(inst)
     s = dict(k=inst['k'], session_config=inst['session_config'], slots=len(ps), started=0, finished=0,
-             waiting=0, playing=0, stale=0, pages={})
+             waiting=0, playing=0, stale=0, pages={}, rounds={}, counts={c: 0 for c in count or {}})
     for p in ps:
         if not p['visited']:
             continue
         s['started'] += 1
+        if count:
+            v = participant_vars(p['vars'])
+            for title, rule in count.items():
+                key, eq, want = rule.partition('=')
+                if (str(v.get(key)) == want) if eq else v.get(key):
+                    s['counts'][title] += 1
         if p['index'] >= p['max_index']:
             s['finished'] += 1
             continue
@@ -511,6 +552,8 @@ def summarize(inst, stale_after=90):
             s['playing'] += 1
         name = f"{p['app']}/{p['page']}"
         s['pages'][name] = s['pages'].get(name, 0) + 1
+        r = s['rounds'].setdefault(name, [p['round'], p['round']])
+        r[0], r[1] = min(r[0], p['round']), max(r[1], p['round'])
     return s
 
 

@@ -10,11 +10,14 @@ List the conditions as A, B, ..., A, B, ... and they rotate over conditions, and
 one condition. A full server is skipped. With "labels", the label itself decides the server.
 """
 import base64
+import datetime
 import hmac
 import html
 import json
+import os
 import re
 import secrets
+import shutil
 import sqlite3
 import sys
 import threading
@@ -73,7 +76,7 @@ def status():
     rows = []
     for k in ORDER:
         try:
-            s = summarize(INST[k])
+            s = summarize(INST[k], count=DASH.get('count'))
         except Exception as e:  # show the page even if one database cannot be read
             s = dict(k=k, session_config=INST[k]['session_config'], error=type(e).__name__)
         s['assigned'] = counts.get(k, 0)
@@ -87,33 +90,105 @@ def status():
     return data
 
 
+# Words of the overview page. [dashboard] language = "ja" in the config switches to Japanese.
+WORDS = dict(
+    en=dict(title='otree-fanout', at='as of {t} (refreshes every 10 seconds)', started='Started', seats='of {n} seats',
+            playing='Active', waiting='On a wait page', stale='No request for 90 s', finished='Reached the last page',
+            servers='oTree servers up', load='load {x}', watch='Watcher', on='running', off='NOT running',
+            revived='restarted {n} times', disk='Free disk', no='No. {k}', target='target {n}', reached='target reached',
+            down='NOT ANSWERING', admin='admin pages', page='Current page', people='People', round='Round',
+            nobody='Nobody is on a page now.', error='database could not be read'),
+    ja=dict(title='実験の状況', at='{t} 時点（10秒ごとに更新）', started='開始した人', seats='席 {n}',
+            playing='進行中', waiting='待機ページ', stale='90秒操作なし', finished='最後のページまで進んだ人',
+            servers='動いている oTree', load='負荷 {x}', watch='見張り', on='動作中', off='止まっています',
+            revived='復帰 {n} 回', disk='ディスクの空き', no='{k}番', target='目安 {n}', reached='募集を止める目安に到達',
+            down='応答なし', admin='管理画面', page='いまのページ', people='人数', round='ラウンド',
+            nobody='いまページにいる人はいません', error='データベースを読めません'))
+DASH = STATE.get('dashboard', {})
+W = {**WORDS.get(DASH.get('language', 'en'), WORDS['en']), **({'title': DASH['title']} if DASH.get('title') else {})}
+CSS = ('body{font:15px/1.5 -apple-system,"Hiragino Sans",sans-serif;margin:16px;color:#222;background:#fafafa}'
+       'h1{font-size:20px;margin:0 0 4px}.k{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}'
+       '.k div{background:#fff;border:1px solid #ddd;border-radius:8px;padding:8px 14px}.k b{font-size:24px;display:block}'
+       '.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px}'
+       '.c{background:#fff;border:1px solid #ddd;border-radius:8px;padding:10px}.c h2{font-size:15px;margin:0 0 4px}'
+       '.c.ng{border:2px solid #c00}table{border-collapse:collapse;width:100%;font-size:13px}'
+       'td,th{padding:2px 4px;text-align:right}td:first-child,th:first-child{text-align:left}'
+       '.b{height:8px;background:#e6e6e6;border-radius:4px;overflow:hidden;margin:3px 0 6px}.b div{height:100%}'
+       '.w{color:#c00;font-weight:600}small{color:#777}.s span{margin-right:12px;white-space:nowrap}a{color:#0E27F5}')
+
+
+def clock(t):
+    """Time of day for the page; [dashboard] timezone = "Asia/Tokyo" overrides the machine's time zone."""
+    if DASH.get('timezone'):
+        from zoneinfo import ZoneInfo
+        return datetime.datetime.fromtimestamp(t, ZoneInfo(DASH['timezone'])).strftime('%H:%M:%S')
+    return time.strftime('%H:%M:%S', time.localtime(t))
+
+
+def machine():
+    """State of the machine and of "fanout.py watch", for the top row of the overview page."""
+    run = STATE_PATH.parent
+    try:
+        os.kill(int((run / 'watch.pid').read_text()), 0)
+        watching = True
+    except (OSError, ValueError):
+        watching = False
+    try:
+        revived = sum('running again' in line for line in open(run / 'watch.log'))
+    except OSError:
+        revived = 0
+    return dict(load=os.getloadavg()[0], free_gb=shutil.disk_usage(run).free / 1e9, watching=watching, revived=revived)
+
+
 def page(data):
-    keys = [('assigned', 'Assigned'), ('started', 'Started'), ('playing', 'Active'), ('waiting', 'Waiting'),
-            ('stale', 'Idle'), ('finished', 'Finished')]
-    by_cfg = {}
-    for s in data['instances']:
-        c = by_cfg.setdefault(s['session_config'], {k: 0 for k, _ in keys})
-        for k, _ in keys:
-            c[k] += s.get(k, 0)
-    th = ''.join(f'<th>{t}</th>' for _, t in keys)
-    out = ['<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="5"><title>otree-fanout</title>',
-           '<style>body{font-family:sans-serif;margin:24px}table{border-collapse:collapse;margin-bottom:24px}'
-           'td,th{border:1px solid #ccc;padding:4px 10px;text-align:right}td.l,th.l{text-align:left}'
-           '.ng{background:#fdd}</style>',
-           f'<h2>By session config</h2><table><tr><th class="l">Session config</th>{th}</tr>']
-    for name, c in by_cfg.items():
-        out.append(f'<tr><td class="l">{html.escape(name)}</td>' + ''.join(f'<td>{c[k]}</td>' for k, _ in keys) + '</tr>')
-    out.append(f'</table><h2>By oTree server</h2><table><tr><th>No.</th><th class="l">Session config</th>{th}'
-               '<th class="l">Current pages</th><th>Up</th></tr>')
-    for s in data['instances']:
-        pages = ' &nbsp; '.join(f'{html.escape(p)} {n}' for p, n in sorted(s.get('pages', {}).items()))
+    e = html.escape
+    rows, target = data['instances'], DASH.get('target')
+    tot = lambda key: sum(s.get(key, 0) for s in rows)   # noqa: E731
+    up = sum(1 for s in rows if s['alive'] and 'error' not in s)
+    m = machine()
+    tile = lambda name, value, note='', bad=False: (   # noqa: E731
+        f'<div>{e(name)}<b class="{"w" if bad else ""}">{value}</b>{e(note)}</div>')
+    out = [f'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="10">'
+           f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{e(W["title"])}</title>'
+           f'<style>{CSS}</style><h1>{e(W["title"])}</h1>'
+           f'<small>{e(W["at"].format(t=clock(data["t"])))}</small><div class="k">',
+           tile(W['started'], tot('started'), W['seats'].format(n=tot('slots'))),
+           tile(W['playing'], tot('playing')), tile(W['waiting'], tot('waiting')), tile(W['stale'], tot('stale')),
+           tile(W['finished'], tot('finished'))]
+    for title in DASH.get('count', {}):
+        out.append(tile(title, sum(s.get('counts', {}).get(title, 0) for s in rows)))
+    out += [tile(W['servers'], f'{up} / {len(rows)}', W['load'].format(x=f'{m["load"]:.2f}'), up < len(rows)),
+            tile(W['watch'], W['on'] if m['watching'] else W['off'], W['revived'].format(n=m['revived']), not m['watching']),
+            tile(W['disk'], f'{m["free_gb"]:.0f} GB', bad=m['free_gb'] < 5), '</div><div class="g">']
+    for s in rows:
         ok = s['alive'] and 'error' not in s
-        out.append(f'<tr class="{"" if ok else "ng"}"><td><a href="{html.escape(s["admin"])}">{s["k"]}</a></td>'
-                   f'<td class="l">{html.escape(s["session_config"])}</td>'
-                   + ''.join(f'<td>{s.get(k, "-")}</td>' for k, _ in keys)
-                   + f'<td class="l">{pages}</td><td>{"yes" if ok else "NO"}</td></tr>')
-    out.append('</table><p>Click a number to open that oTree server\'s admin pages. "Idle" = no request for 90 seconds. '
-               '"Finished" = reached the last page. Refreshes every 5 seconds.</p>')
+        started = s.get('started', 0)
+        goal = target or s.get('slots') or 1
+        hit = bool(target) and started >= target
+        head = f'{e(W["no"].format(k=s["k"]))}　{e(s["session_config"])}'
+        if not ok:
+            head += f'　<span class="w">{e(W["down"] if not s["alive"] else W["error"])}</span>'
+        line = f'{e(W["started"])} <b>{started}</b> / ' + (
+            f'{e(W["target"].format(n=target))}（{e(W["seats"].format(n=s.get("slots", "-")))}）' if target
+            else e(W['seats'].format(n=s.get('slots', '-'))))
+        if hit:
+            line += f'　<span class="w">{e(W["reached"])}</span>'
+        stats = [(W['playing'], s.get('playing', 0)), (W['waiting'], s.get('waiting', 0)), (W['stale'], s.get('stale', 0)),
+                 (W['finished'], s.get('finished', 0))] + list(s.get('counts', {}).items())
+        out.append(f'<div class="c{"" if ok else " ng"}"><h2>{head}</h2><div>{line}</div>'
+                   f'<div class="b"><div style="width:{min(100, round(100 * started / goal))}%;'
+                   f'background:{"#E861C2" if hit else "#0E27F5"}"></div></div>'
+                   '<div class="s">' + ''.join(f'<span>{e(n)} <b>{v}</b></span>' for n, v in stats) + '</div>')
+        if s.get('pages'):
+            out.append(f'<table><tr><th>{e(W["page"])}<th>{e(W["people"])}<th>{e(W["round"])}</tr>')
+            for name, n in sorted(s['pages'].items(), key=lambda x: -x[1]):
+                lo, hi = s.get('rounds', {}).get(name, ['', ''])
+                out.append(f'<tr><td>{e(name)}<td>{n}<td>{lo if lo == hi else f"{lo}–{hi}"}</tr>')
+            out.append('</table>')
+        elif ok:
+            out.append(f'<small>{e(W["nobody"])}</small>')
+        out.append(f'<div><small><a href="{e(s["admin"])}" target="_top">{e(W["admin"])}</a></small></div></div>')
+    out.append('</div>')
     return ''.join(out)
 
 

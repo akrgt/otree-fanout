@@ -243,6 +243,33 @@ their oTree server. The participant sees one address from start to finish.
 - If `settings.py` sets `DATABASE_URL` itself, the copy overrides it with the configured value, and
   `up` checks where each server is really connected before erasing anything.
 
+## Overview page
+
+`/desk` shows everything on one page and refreshes every ten seconds. The top row has the totals
+(started, active, on a wait page, no request for 90 seconds, reached the last page), how many oTree
+servers answer, the machine's load, whether `watch` is running and how often it restarted
+something, and the free disk space. Below it is one card per oTree server with its head counts, the
+pages participants are on (with round numbers), and a link to that server's admin pages. A server
+that does not answer gets a red border.
+
+Each oTree server's admin pages also get a "Report" tab that shows this overview, so you can move
+between one server and the whole study. The tab is added to the copy of the project, in the first
+app of the session config, unless that app already has an `admin_report.html`.
+
+Optional settings:
+
+```toml
+[dashboard]
+title = "My study"
+language = "ja"              # "en" (default) or "ja"
+timezone = "Asia/Tokyo"      # for the clock on the page; default is the machine's time zone
+target = 240                 # recruiting target per server: a progress bar, and a note when it is reached
+
+[dashboard.count]            # extra head counts from participant.vars: true, or equal to a value
+"Dropped out" = "dropped_out"
+"No group formed" = "cancellation_reason=initial_matching_timeout"
+```
+
 ## Keeping servers alive
 
 `watch` checks every oTree server and the front desk every three seconds. When one does not answer,
