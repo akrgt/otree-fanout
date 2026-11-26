@@ -193,7 +193,13 @@ Your app code (pages, models, templates) is used as it is. A few things to check
 `export` downloads oTree's "all apps (wide)" CSV from every server and stacks them into one file,
 adding the columns `fanout_instance` (server number) and `fanout_session_config`. As in oTree's own
 export, there is one row per seat, including seats nobody used; `participant.visited` tells them
-apart. Other exports
+apart. The same files can be downloaded from the overview page (`/desk`, "Download the data of all
+servers (zip)", i.e. `/desk/export.zip`: one CSV per server plus `all_wide.csv`; it always asks for
+the admin password and serves one download at a time). During a study, the participants of a server
+wait while its data is read: with seven servers of 300 seats (2,100 rows, 300 simulated participants
+under way on one of them) a download took 1.4 to 1.7 seconds and a light request to the busy server
+waited up to 1.0 second; with seven servers of 24 seats it took 0.3 seconds and no extra wait was
+visible. Other exports
 (page times, custom exports, chat logs) are not merged; download them from each server's admin
 pages, which you reach from `/desk`.
 
@@ -276,7 +282,8 @@ target = 240                 # recruiting target per server: a progress bar, and
 `watch` checks every oTree server and the front desk every three seconds. When one does not answer,
 it stops what is left of it and starts it again on the same database, without copying or resetting
 anything, and writes a line to `<run_dir>/watch.log`. A server that dies five times within ten
-minutes (a full disk, a stopped database) is no longer restarted, only reported. To be told at once,
+minutes (a full disk, a stopped database) is reported once and from then on tried again only once a
+minute, so that it comes back by itself when the cause is gone. To be told at once,
 set `notify = "your-command"` in the config; the message is passed to it as the last argument.
 
 In one test with 168 simulated participants in seven conditions, oTree servers were killed 15 times
@@ -292,6 +299,49 @@ seconds. Limits: a request that the server was already working on when it died s
 participant then sees the notice and continues from the current page (in a repeat of the test above,
 25 of about 11,000 requests, against 56 without the holding). A page timeout that falls due while
 the server is down is not submitted by oTree afterwards.
+
+**Mind the Caddy version.** Holding a form submission (POST) that arrives while the server is down
+was verified with Caddy 2.11.9. With Caddy 2.10.2, GET requests were held and delivered, but every
+POST sent during the outage failed with 502 the moment the server was back (log: `ContentLength=29
+with Body length 0`); the participant then sees the notice, the same page opens again, and the input
+has to be entered again. In a test with eight real browsers, in which oTree was killed eight times at
+the moment somebody was on the grouping wait page, the results wait page, a timed task and the
+contribution page, all eight finished ten rounds without reloading or re-entering anything with
+2.11.9; with 2.10.2 only one did (the simulated participants do not enter a value twice). Which
+version fixed this was not looked up.
+
+### Coming back by itself after a reboot
+
+The only command to run at boot is `watch` (never `up`: it resets the database). `watch` starts
+whatever does not answer on the same database. A systemd unit:
+
+```ini
+[Unit]
+Description=otree-fanout watcher (revives the oTree servers and the front desk)
+After=network-online.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/fanout/tool
+# db.env holds the values used as ${...} in the config (database address, admin_password)
+ExecStart=/bin/bash -c 'set -a; . /home/ubuntu/fanout/db.env; set +a; exec /home/ubuntu/fanout/venv/bin/python fanout.py watch my_study.toml'
+LimitNOFILE=65536
+Restart=always
+RestartSec=5
+# stopping the watcher must not stop the oTree servers it started
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target
+```
+
+In one test, with 168 simulated participants under way, the watcher, all seven oTree servers, the
+front desk and Caddy were killed and the database was stopped and started; then the `ExecStart` line
+above was run. Everything answered again after four seconds, all 168 finished, and the data had no
+inconsistencies. A reboot of the machine itself was not tested. `down` and `revive` stop a process
+only if both its recorded number and its command line match, so numbers that belong to other
+programs after a reboot are left alone.
 
 ## Load test
 

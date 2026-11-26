@@ -95,14 +95,6 @@ def http(url, key=None, data=None, timeout=120):
         return r.read()
 
 
-def alive(pgid):
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except (ProcessLookupError, PermissionError):
-        return False
-
-
 def check_db_target(cfg, d, env, k):
     """Before resetdb, confirm that the database the copied settings.py ends up with is the intended one."""
     py = Path(shutil.which(cfg['otree']) or cfg['otree']).resolve().parent / 'python'
@@ -128,8 +120,10 @@ def add_report_tab(cfg, d, env, name):
     if (d / app / 'admin_report.html').exists() or (d / app / 'AdminReport.html').exists():
         return False
     src = '/desk' if cfg.get('public_url') else f"http://{cfg['host']}:{cfg['desk_port']}/desk"
+    link = ('すべての条件の状況を別のページで開く' if cfg.get('dashboard', {}).get('language') == 'ja'
+            else 'Open the overview of all servers in its own page')
     (d / app / 'admin_report.html').write_text(
-        f'<p><a href="{src}" target="_top">Open the overview of all servers in its own page</a></p>\n'
+        f'<p><a href="{src}" target="_top">{link}</a></p>\n'
         f'<iframe src="{src}" style="width:100%;height:80vh;border:1px solid #ddd;border-radius:8px"></iframe>\n',
         encoding='utf-8')
     return True
@@ -187,7 +181,7 @@ def caddyfile(cfg, instances):
 
 def up(cfg):
     run = cfg['run_dir']
-    if state_path(cfg).exists() and any(alive(i['pgid']) for i in read_state(cfg)['instances']):
+    if state_path(cfg).exists() and any(group_members(i['pgid']) for i in read_state(cfg)['instances']):
         sys.exit('Already running. Run "down" first.')
     if run.exists():  # never delete the previous run; move it aside
         old = run.with_name(run.name + time.strftime('_old_%Y%m%d_%H%M%S'))
@@ -418,9 +412,10 @@ def revive(cfg):
         print('Everything answers; nothing was restarted.')
 
 
-def watch(cfg, every=3, max_revives=5, window=600):
+def watch(cfg, every=3, max_revives=5, window=600, retry_every=60):
     """Check every few seconds and revive what has died. A server that keeps dying (full disk, database
-    down) is revived at most max_revives times per window seconds; after that it is only reported."""
+    down) is revived at once at most max_revives times per window seconds; after that it is reported and
+    tried again only once every retry_every seconds, so that it comes back by itself when the cause is gone."""
     run = cfg['run_dir']
     pid_file = run / 'watch.pid'
     if pid_file.exists():
@@ -429,7 +424,7 @@ def watch(cfg, every=3, max_revives=5, window=600):
                 ['ps', '-p', old, '-o', 'args='], capture_output=True, text=True).stdout.splitlines()):
             sys.exit(f'A watcher is already running (pid {old}).')
     pid_file.write_text(str(os.getpid()))
-    history, slow, gave_up = {}, {}, set()
+    history, slow, held = {}, {}, {}
 
     def say(msg):
         line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
@@ -443,6 +438,22 @@ def watch(cfg, every=3, max_revives=5, window=600):
             except OSError as e:
                 print('notify failed:', e, flush=True)
 
+    def may_revive(key, name, where):
+        """True if key may be revived now. Past the limit: one report, then one try every retry_every seconds."""
+        history[key] = [t for t in history.get(key, []) if time.time() - t < window]
+        if len(history[key]) < max_revives:
+            held.pop(key, None)
+            history[key].append(time.time())
+            return True
+        if key not in held:
+            held[key] = time.time()
+            say(f'{name} keeps dying; from now on it is tried once every {retry_every} s. Look at {where}')
+            return False
+        if time.time() - held[key] < retry_every:
+            return False
+        held[key] = time.time()
+        return True
+
     say(f'watching {len(read_state(cfg)["instances"])} oTree servers and the front desk')
     try:
         while True:
@@ -451,28 +462,18 @@ def watch(cfg, every=3, max_revives=5, window=600):
                 k = i['k']
                 h = health(i, st['rest_key'])
                 slow[k] = slow.get(k, 0) + 1 if h == 'slow' else 0
-                if h == 'ok' or (h == 'slow' and slow[k] < 3) or k in gave_up:
+                if h == 'ok' or (h == 'slow' and slow[k] < 3):
                     continue
-                recent = [t for t in history.get(k, []) if time.time() - t < window]
-                if len(recent) >= max_revives:
-                    gave_up.add(k)
-                    say(f'oTree {k} ({i["session_config"]}) keeps dying; NOT revived again. Look at {i["dir"]}/server.log')
+                if not may_revive(k, f'oTree {k} ({i["session_config"]})', f'{i["dir"]}/server.log'):
                     continue
                 t0 = time.time()
                 ok = revive_instance(cfg, st, i)
-                history[k] = recent + [time.time()]
                 slow[k] = 0
                 say(f'oTree {k} ({i["session_config"]}) was {h}; '
                     + (f'running again after {time.time() - t0:.1f} s' if ok else 'revive FAILED'))
-            if not port_open(st['desk_url']) and 'desk' not in gave_up:
-                recent = [t for t in history.get('desk', []) if time.time() - t < window]
-                if len(recent) >= max_revives:
-                    gave_up.add('desk')
-                    say('front desk keeps dying; NOT revived again. Look at desk.log')
-                else:
-                    ok = revive_desk(cfg, st)
-                    history['desk'] = recent + [time.time()]
-                    say('front desk was dead; ' + ('running again' if ok else 'revive FAILED'))
+            if not port_open(st['desk_url']) and may_revive('desk', 'front desk', 'desk.log'):
+                ok = revive_desk(cfg, st)
+                say('front desk was dead; ' + ('running again' if ok else 'revive FAILED'))
             time.sleep(every)
     finally:
         if pid_file.exists() and pid_file.read_text().strip() == str(os.getpid()):
@@ -489,13 +490,21 @@ def down(cfg):
             os.kill(int(w), signal.SIGTERM)
             time.sleep(1)
             print('Stopped the watcher')
-    pgids = [i['pgid'] for i in st['instances']] + ([st['desk_pgid']] if st.get('desk_pgid') else [])
+    # by process group AND command line: after a reboot the numbers in state.json may belong to other programs
+    groups = [(i['pgid'], 'otree') for i in st['instances']] + ([(st['desk_pgid'], 'desk.py')] if st.get('desk_pgid') else [])
+    stopped = set()
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        for g in pgids:
-            if alive(g):
-                os.killpg(g, sig)
+        pids = [pid for g, word in groups for pid in group_members(g, word)]
+        if not pids:
+            break
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+                stopped.add(pid)
+            except ProcessLookupError:
+                pass
         time.sleep(2)
-    print('Stopped:', len(pgids), 'processes')
+    print('Stopped:', len(stopped), 'processes')
 
 
 PARTICIPANT_SQL = ('select label, code, visited, _index_in_pages, _max_page_index, _current_app_name, '
@@ -572,14 +581,13 @@ def status(cfg):
               f"{s['waiting']:>7} {s['stale']:>5} {s['finished']:>8}  {'yes' if port_open(i['url']) else 'NO'}")
 
 
-def export(cfg):
-    st = read_state(cfg)
-    out_dir = cfg['run_dir'] / 'export'
-    out_dir.mkdir(exist_ok=True)
-    rows, cols = [], ['fanout_instance', 'fanout_session_config']
+def collect_export(st):
+    """The wide data of every oTree server, fetched one server after another.
+    Returns ({file name: text}, number of rows); 'all_wide.csv' is all servers in one table."""
+    files, rows, cols = {}, [], ['fanout_instance', 'fanout_session_config']
     for i in st['instances']:
         text = http(i['url'] + '/api/export_wide', st['rest_key']).decode('utf-8-sig')
-        (out_dir / f"inst{i['k']}_wide.csv").write_text(text, encoding='utf-8')
+        files[f"inst{i['k']}_wide.csv"] = text
         reader = csv.DictReader(io.StringIO(text))
         for c in reader.fieldnames or []:
             if c not in cols:
@@ -587,12 +595,23 @@ def export(cfg):
         for r in reader:
             r['fanout_instance'], r['fanout_session_config'] = i['k'], i['session_config']
             rows.append(r)
-    out = out_dir / 'all_wide.csv'
-    with open(out, 'w', newline='', encoding='utf-8') as f:
-        w = csv.DictWriter(f, fieldnames=cols)
-        w.writeheader()
-        w.writerows(rows)
-    print(f"{len(st['instances'])} oTree servers, {len(rows)} rows -> {out}")
+    buf = io.StringIO(newline='')
+    w = csv.DictWriter(buf, fieldnames=cols)
+    w.writeheader()
+    w.writerows(rows)
+    files['all_wide.csv'] = buf.getvalue()
+    return files, len(rows)
+
+
+def export(cfg):
+    st = read_state(cfg)
+    out_dir = cfg['run_dir'] / 'export'
+    out_dir.mkdir(exist_ok=True)
+    files, n = collect_export(st)
+    for name, text in files.items():
+        with open(out_dir / name, 'w', newline='', encoding='utf-8') as f:
+            f.write(text)
+    print(f"{len(st['instances'])} oTree servers, {n} rows -> {out_dir / 'all_wide.csv'}")
 
 
 if __name__ == '__main__':
