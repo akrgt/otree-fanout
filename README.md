@@ -222,7 +222,8 @@ With an interval in the config, `watch` keeps copying. Each copy adds one line t
 ```toml
 [backup]
 every = 300          # seconds; without it nothing is copied automatically
-# pg_dump = "/usr/lib/postgresql/16/bin/pg_dump"   # if pg_dump is not on PATH (put it near the top of the config)
+# only if pg_dump is not on PATH; put it before the first [[instance]]:
+# pg_dump = "/usr/lib/postgresql/16/bin/pg_dump"
 ```
 
 To restore, create an empty database and run `pg_restore --no-owner -d <database> inst1.pgc`; to get
@@ -379,7 +380,12 @@ transient systemd unit: restarting or stopping the unit left the oTree servers r
 processes, killing the watcher brought back only the watcher after 5 s, and a killed oTree server was
 revived by it. While a watcher started by hand is still running, the unit's watcher exits ("already
 running") and is restarted every 5 s; once the manual one is stopped, the next restart takes over.
-A reboot of the machine itself was not tested. `down` and `revive` stop a process
+`down` leaves a mark, so a watcher that is restarted automatically starts nothing until `up` or
+`revive` is run (you can run `down` and then `up` while the unit stays active). The watcher also keeps
+its hands off while `up` or `revive` is starting the servers. To bring back what `down` stopped, with
+the same data, use `revive`. The mark exists since the version of 2026-11-27: if a run that was
+stopped by an older `down` is still there, run `down` once more with the new version before enabling
+the unit, or the watcher will start that old run again. A reboot of the machine itself was not tested. `down` and `revive` stop a process
 only if both its recorded number and its command line match, so numbers that belong to other
 programs after a reboot are left alone.
 

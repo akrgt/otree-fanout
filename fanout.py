@@ -259,7 +259,8 @@ def up(cfg):
     state = dict(rest_key=key, admin_password=pw, room=cfg['room'], instances=instances,
                  route='label' if cfg.get('labels') else 'order', messages=cfg['messages'],
                  dashboard=cfg.get('dashboard', {}),
-                 desk_url=f"http://{cfg['host']}:{cfg['desk_port']}", public_url=cfg.get('public_url', ''))
+                 desk_url=f"http://{cfg['host']}:{cfg['desk_port']}", public_url=cfg.get('public_url', ''),
+                 starting=True)  # a watcher that is already running (systemd) keeps its hands off until "up" is done
     if cfg.get('public_url'):
         (run / 'Caddyfile').write_text(caddyfile(cfg, instances), encoding='utf-8')
     state_path(cfg).write_text(json.dumps(state, indent=1))
@@ -284,6 +285,7 @@ def up(cfg):
     p = subprocess.Popen([sys.executable, str(HERE / 'desk.py'), str(state_path(cfg)), cfg['host'],
                           str(cfg['desk_port'])], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     state['desk_pgid'] = p.pid
+    state.pop('starting')
     state_path(cfg).write_text(json.dumps(state, indent=1))
     base = (cfg.get('public_url') or state['desk_url']).rstrip('/')
     if cfg.get('labels'):
@@ -399,17 +401,26 @@ def revive_desk(cfg, st):
 def revive(cfg):
     """Restart whatever is not answering. Servers that answer are left alone."""
     st = read_state(cfg)
+    if st.pop('stopped', None):  # "down" had stopped this run; "revive" starts it again with the same data
+        print('This run had been stopped by "down"; starting it again with the same data.')
+    # While this command works, a running watcher must not start the same servers a second time.
+    st['starting'] = True
+    state_path(cfg).write_text(json.dumps(st, indent=1))
     n = 0
-    for i in st['instances']:
-        h = health(i, st['rest_key'])
-        if h == 'ok':
-            continue
-        ok = revive_instance(cfg, st, i)
-        n += 1
-        print(f"oTree {i['k']} was {h}: {'running again' if ok else 'DID NOT START, see ' + i['dir'] + '/server.log'}")
-    if not port_open(st['desk_url']):
-        n += 1
-        print('front desk was dead:', 'running again' if revive_desk(cfg, st) else 'DID NOT START, see desk.log')
+    try:
+        for i in st['instances']:
+            h = health(i, st['rest_key'])
+            if h == 'ok':
+                continue
+            ok = revive_instance(cfg, st, i)
+            n += 1
+            print(f"oTree {i['k']} was {h}: {'running again' if ok else 'DID NOT START, see ' + i['dir'] + '/server.log'}")
+        if not port_open(st['desk_url']):
+            n += 1
+            print('front desk was dead:', 'running again' if revive_desk(cfg, st) else 'DID NOT START, see desk.log')
+    finally:
+        st.pop('starting', None)
+        state_path(cfg).write_text(json.dumps(st, indent=1))
     if not n:
         print('Everything answers; nothing was restarted.')
 
@@ -469,14 +480,28 @@ def watch(cfg, every=3, max_revives=5, window=600, retry_every=60):
         if old.isdigit() and any('fanout.py' in line and ' watch' in line for line in subprocess.run(
                 ['ps', '-p', old, '-o', 'args='], capture_output=True, text=True).stdout.splitlines()):
             sys.exit(f'A watcher is already running (pid {old}).')
-    pid_file.write_text(str(os.getpid()))
     history, slow, held = {}, {}, {}
 
     def say(msg):
         line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
         print(line, flush=True)
-        with open(run / 'watch.log', 'a') as f:
-            f.write(line + '\n')
+        try:
+            with open(run / 'watch.log', 'a') as f:
+                f.write(line + '\n')
+        except OSError:  # no run folder yet
+            pass
+
+    def current():
+        """(state, '') when there is something to watch, else (None, why not)."""
+        try:
+            st = read_state(cfg)
+        except (OSError, ValueError):
+            return None, 'there is no state.json ("up" has not run yet, or is running now)'
+        if st.get('starting'):
+            return None, '"up" or "revive" is starting the servers'
+        if st.get('stopped'):
+            return None, 'the run was stopped by "down"; waiting for "up" or "revive"'
+        return st, ''
         if cfg.get('notify'):  # a command of your own; the message is passed as its last argument
             try:
                 subprocess.Popen(shlex.split(os.path.expanduser(cfg['notify'])) + [msg],
@@ -505,6 +530,8 @@ def watch(cfg, every=3, max_revives=5, window=600, retry_every=60):
         failing = False
         while True:
             time.sleep(every_s)
+            if current()[0] is None:
+                continue
             try:
                 out, size, sec = backup(cfg)
                 with open(run / 'backup.log', 'a') as f:
@@ -520,11 +547,23 @@ def watch(cfg, every=3, max_revives=5, window=600, retry_every=60):
     every_s = cfg.get('backup', {}).get('every', 0)
     if every_s:
         threading.Thread(target=backup_loop, args=(max(30, every_s),), daemon=True).start()
-    say(f'watching {len(read_state(cfg)["instances"])} oTree servers and the front desk'
-        + (f'; copying the databases every {max(30, every_s)} s' if every_s else ''))
+    say('the watcher has started' + (f'; copying the databases every {max(30, every_s)} s' if every_s else ''))
+    idle = None
     try:
         while True:
-            st = read_state(cfg)
+            if run.exists() and not pid_file.exists():  # also after "up" has moved the old run folder aside
+                pid_file.write_text(str(os.getpid()))
+            st, why = current()
+            if st is None:
+                if why != idle:
+                    say(f'not watching: {why}')
+                idle = why
+                time.sleep(every)
+                continue
+            if idle != '':
+                say(f'watching {len(st["instances"])} oTree servers and the front desk')
+                history.clear(), slow.clear(), held.clear()
+                idle = ''
             for i in st['instances']:
                 k = i['k']
                 h = health(i, st['rest_key'])
@@ -549,6 +588,10 @@ def watch(cfg, every=3, max_revives=5, window=600, retry_every=60):
 
 def down(cfg):
     st = read_state(cfg)
+    # A watcher that is restarted automatically (systemd, Restart=always) would bring everything back
+    # a few seconds later. This mark tells it to wait for "up" or "revive".
+    st['stopped'] = True
+    state_path(cfg).write_text(json.dumps(st, indent=1))
     pid_file = cfg['run_dir'] / 'watch.pid'
     if pid_file.exists():  # stop the watcher first, or it would bring everything back
         w = pid_file.read_text().strip()
@@ -557,6 +600,9 @@ def down(cfg):
             os.kill(int(w), signal.SIGTERM)
             time.sleep(1)
             print('Stopped the watcher')
+            # the watcher may have written its own copy of the state while it was being stopped
+            st = dict(read_state(cfg), stopped=True)
+            state_path(cfg).write_text(json.dumps(st, indent=1))
     # by process group AND command line: after a reboot the numbers in state.json may belong to other programs
     groups = [(i['pgid'], 'otree') for i in st['instances']] + ([(st['desk_pgid'], 'desk.py')] if st.get('desk_pgid') else [])
     stopped = set()
