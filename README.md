@@ -203,6 +203,34 @@ visible. Other exports
 (page times, custom exports, chat logs) are not merged; download them from each server's admin
 pages, which you reach from `/desk`.
 
+
+### Copies of the data during the study
+
+`backup` copies every server's database as it is, without going through oTree (`pg_dump` for
+PostgreSQL, SQLite's own backup call for SQLite). Nothing inside oTree is held up, so no participant
+waits for it. The copies go to `<run_dir>/backup/<date_time>/` and stay on this machine. Old copies
+are never removed, so watch the free space yourself (with less than 2 GB free no copy is made, and
+that is reported).
+
+```sh
+python fanout.py backup my_study.toml      # one copy, now
+```
+
+With an interval in the config, `watch` keeps copying. Each copy adds one line to
+`<run_dir>/backup.log`; a failure is reported once in the watcher's log (and to `notify`).
+
+```toml
+[backup]
+every = 300          # seconds; without it nothing is copied automatically
+# pg_dump = "/usr/lib/postgresql/16/bin/pg_dump"   # if pg_dump is not on PATH (put it near the top of the config)
+```
+
+To restore, create an empty database and run `pg_restore --no-owner -d <database> inst1.pgc`; to get
+CSV files, point oTree at the restored database and export. In one test (7 conditions x 300 seats,
+300 simulated participants playing in one of them) the seven copies took 0.6 s and about 1.3 MB in
+total, with no visible increase in the wait of light requests. In the same test the oTree process
+used at most 128 MB around the exports that do go through oTree (`export` and the zip).
+
 ## How it works
 
 **Why one oTree server uses one core.** oTree processes page loads and live updates (the websocket
@@ -346,7 +374,12 @@ WantedBy=multi-user.target
 In one test, with 168 simulated participants under way, the watcher, all seven oTree servers, the
 front desk and Caddy were killed and the database was stopped and started; then the `ExecStart` line
 above was run. Everything answered again after four seconds, all 168 finished, and the data had no
-inconsistencies. A reboot of the machine itself was not tested. `down` and `revive` stop a process
+inconsistencies. The settings of the unit above (`KillMode=process`, `Restart=always`) were checked with a
+transient systemd unit: restarting or stopping the unit left the oTree servers running as the same
+processes, killing the watcher brought back only the watcher after 5 s, and a killed oTree server was
+revived by it. While a watcher started by hand is still running, the unit's watcher exits ("already
+running") and is restarted every 5 s; once the manual one is stopped, the next restart takes over.
+A reboot of the machine itself was not tested. `down` and `revive` stop a process
 only if both its recorded number and its command line match, so numbers that belong to other
 programs after a reboot are left alone.
 

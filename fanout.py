@@ -9,6 +9,7 @@ session, and a small front desk sends each participant to one of them.
   python fanout.py down   fanout.toml   # stop everything
   python fanout.py revive fanout.toml   # restart any oTree server that has died, keeping its data (PostgreSQL only)
   python fanout.py watch  fanout.toml   # keep checking, and revive automatically (runs until stopped)
+  python fanout.py backup fanout.toml   # copy every server's database once, straight from the database
 
 Keep run_dir outside synced folders (Dropbox etc.).
 """
@@ -29,6 +30,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 import urllib.error
@@ -412,6 +414,50 @@ def revive(cfg):
         print('Everything answers; nothing was restarted.')
 
 
+def backup(cfg):
+    """Copy every server's database into <run_dir>/backup/<time>/, straight from the database and not
+    through oTree, so that no participant waits for it (pg_dump for PostgreSQL, SQLite's own backup call).
+    The copies stay on this machine. Returns (folder, bytes, seconds)."""
+    st = read_state(cfg)
+    if shutil.disk_usage(cfg['run_dir']).free < 2 * 1024 ** 3:
+        raise RuntimeError('less than 2 GB of disk left; no copy was made')
+    out = cfg['run_dir'] / 'backup' / time.strftime('%Y%m%d_%H%M%S')
+    tmp = out.with_name(out.name + '.partial')  # renamed when all copies are complete
+    tmp.mkdir(parents=True)
+    tmp.parent.chmod(0o700)
+    t0 = time.time()
+    for i in st['instances']:
+        if i.get('db_url'):
+            from sqlalchemy.engine.url import make_url  # this path exists in old and new SQLAlchemy
+            u = make_url(i['db_url'])
+            env = dict(os.environ)  # the password goes through the environment, not the command line
+            for name, v in (('PGHOST', u.query.get('host') or u.host), ('PGPORT', u.query.get('port') or u.port),
+                            ('PGUSER', u.username), ('PGPASSWORD', u.password), ('PGDATABASE', u.database)):
+                if v:
+                    env[name] = str(v)
+            got = subprocess.run([os.path.expanduser(cfg.get('pg_dump', 'pg_dump')), '-Fc', '-f',
+                                  str(tmp / f"inst{i['k']}.pgc")], env=env, capture_output=True, text=True,
+                                 timeout=600)
+            if got.returncode != 0:
+                raise RuntimeError(f"pg_dump failed for oTree {i['k']}: {got.stderr.strip()[-300:]}")
+        else:
+            src = sqlite3.connect(f"file:{i['dir']}/db.sqlite3?mode=ro", uri=True, timeout=30)
+            dst = sqlite3.connect(tmp / f"inst{i['k']}.sqlite3")
+            try:
+                src.backup(dst)
+            finally:
+                src.close()
+                dst.close()
+    tmp.rename(out)
+    size = sum(f.stat().st_size for f in out.iterdir())
+    return out, size, time.time() - t0
+
+
+def backup_once(cfg):
+    out, size, sec = backup(cfg)
+    print(f'{out}  {size / 1e6:.1f} MB  {sec:.1f} s')
+
+
 def watch(cfg, every=3, max_revives=5, window=600, retry_every=60):
     """Check every few seconds and revive what has died. A server that keeps dying (full disk, database
     down) is revived at once at most max_revives times per window seconds; after that it is reported and
@@ -454,7 +500,28 @@ def watch(cfg, every=3, max_revives=5, window=600, retry_every=60):
         held[key] = time.time()
         return True
 
-    say(f'watching {len(read_state(cfg)["instances"])} oTree servers and the front desk')
+    def backup_loop(every_s):
+        """Copy the databases every every_s seconds. One line per copy in backup.log; a failure is reported once."""
+        failing = False
+        while True:
+            time.sleep(every_s)
+            try:
+                out, size, sec = backup(cfg)
+                with open(run / 'backup.log', 'a') as f:
+                    f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {out.name} {size / 1e6:.1f} MB {sec:.1f} s\n")
+                if failing:
+                    say('backup works again')
+                failing = False
+            except Exception as e:  # the watcher must go on whatever happens to a copy
+                if not failing:
+                    say(f'backup FAILED: {e}')
+                failing = True
+
+    every_s = cfg.get('backup', {}).get('every', 0)
+    if every_s:
+        threading.Thread(target=backup_loop, args=(max(30, every_s),), daemon=True).start()
+    say(f'watching {len(read_state(cfg)["instances"])} oTree servers and the front desk'
+        + (f'; copying the databases every {max(30, every_s)} s' if every_s else ''))
     try:
         while True:
             st = read_state(cfg)
@@ -615,8 +682,8 @@ def export(cfg):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] not in ('up', 'down', 'status', 'export', 'revive', 'watch'):
+    if len(sys.argv) != 3 or sys.argv[1] not in ('up', 'down', 'status', 'export', 'revive', 'watch', 'backup'):
         sys.exit(__doc__)
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))  # so that "finally" blocks run when stopped
     {'up': up, 'down': down, 'status': status, 'export': export, 'revive': revive,
-     'watch': watch}[sys.argv[1]](load(sys.argv[2]))
+     'watch': watch, 'backup': backup_once}[sys.argv[1]](load(sys.argv[2]))
