@@ -126,18 +126,23 @@ WORDS = dict(
             st=dict(playing='進行中', waiting='待機ページ', stale='操作なし', finished='最後のページ')))
 DASH = STATE.get('dashboard', {})
 W = {**WORDS.get(DASH.get('language', 'en'), WORDS['en']), **({'title': DASH['title']} if DASH.get('title') else {})}
-CSS = ('body{font:15px/1.5 -apple-system,"Hiragino Sans",sans-serif;margin:16px;color:#222;background:#fafafa}'
+CSS = ('body{font:15px/1.5 -apple-system,"Hiragino Sans",sans-serif;margin:16px;color:#222;background:#fff}'
        'h1{font-size:20px;margin:0 0 4px}.k{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}'
-       '.k div{background:#fff;border:1px solid #ddd;border-radius:8px;padding:8px 14px}.k b{font-size:24px;display:block}'
+       '.k div,.c,.d{background:#fff;border:1px solid #e2e2e2;border-radius:8px;box-shadow:0 1px 2px rgba(0,0,0,.05)}'
+       '.k div{padding:8px 14px}.k b{font-size:24px;display:block}'
        '.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px}'
-       '.c{background:#fff;border:1px solid #ddd;border-radius:8px;padding:10px}.c h2{font-size:15px;margin:0 0 4px}'
-       '.c.ng{border:2px solid #c00}table{border-collapse:collapse;width:100%;font-size:13px}'
+       '.c{padding:10px}.c h2{font-size:15px;margin:0 0 4px}'
+       '.c.ng{border:2px solid #c0352b}table{border-collapse:collapse;width:100%;font-size:13px}'
        'td,th{padding:2px 4px;text-align:right}td:first-child,th:first-child{text-align:left}'
-       '.b{height:8px;background:#e6e6e6;border-radius:4px;overflow:hidden;margin:3px 0 6px}.b div{height:100%}'
-       '.w{color:#c00;font-weight:600}small{color:#777}.s span{margin-right:12px;white-space:nowrap}a{color:#0E27F5}'
-       '.d{background:#fff;border:1px solid #ddd;border-radius:8px;padding:10px;margin:10px 0;overflow-x:auto}'
+       '.b{height:8px;background:#eee;border-radius:4px;overflow:hidden;margin:3px 0 6px}.b div{height:100%}'
+       '.w{color:#c0352b;font-weight:600}small{color:#777}.s{display:flex;flex-wrap:wrap}.s span{margin-right:12px;white-space:nowrap}'
+       'a{color:#222;text-decoration:underline}'   # colour is kept for warnings only
+       'a.btn{display:inline-block;padding:5px 14px;border:1px solid #999;border-radius:6px;background:#fff;'
+       'text-decoration:none;font-size:13px;font-weight:600;margin:6px 4px 0 0}a.btn:hover{background:#f2f2f2}'
+       '.d{padding:10px;margin:10px 0;overflow-x:auto}'
        '.d h2{font-size:15px;margin:0 0 6px}.d td,.d th{text-align:left;padding:3px 8px;white-space:nowrap}'
-       '.d th{border-bottom:1px solid #ddd}.d td.n,.d th.n{text-align:right}.d tr.fin td{color:#999}')
+       '.d th{border-bottom:1px solid #ddd;color:#666}.d td.n,.d th.n{text-align:right}.d tr.fin td{color:#999}')
+BAR, BAR_HIT = '#555b63', '#1f2328'   # progress bar: below the target / target reached
 
 
 def clock(t):
@@ -174,8 +179,8 @@ def page(data):
     out = [f'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="10">'
            f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{e(W["title"])}</title>'
            f'<style>{CSS}</style><h1>{e(W["title"])}</h1>'
-           f'<small>{e(W["at"].format(t=clock(data["t"])))}　<a href="/desk/export.zip" target="_top">{e(W["export"])}</a>'
-           f'</small><div class="k">',
+           f'<small>{e(W["at"].format(t=clock(data["t"])))}</small>　'
+           f'<a class="btn" href="/desk/export.zip" target="_top">{e(W["export"])}</a><div class="k">',
            tile(W['started'], tot('started'), W['seats'].format(n=tot('slots'))),
            tile(W['playing'], tot('playing')), tile(W['waiting'], tot('waiting')), tile(W['stale'], tot('stale')),
            tile(W['finished'], tot('finished'))]
@@ -201,7 +206,7 @@ def page(data):
                  (W['finished'], s.get('finished', 0))] + list(s.get('counts', {}).items())
         out.append(f'<div class="c{"" if ok else " ng"}"><h2>{head}</h2><div>{line}</div>'
                    f'<div class="b"><div style="width:{min(100, round(100 * started / goal))}%;'
-                   f'background:{"#E861C2" if hit else "#0E27F5"}"></div></div>'
+                   f'background:{BAR_HIT if hit else BAR}"></div></div>'
                    '<div class="s">' + ''.join(f'<span>{e(n)} <b>{v}</b></span>' for n, v in stats) + '</div>')
         if s.get('pages'):
             out.append(f'<table><tr><th>{e(W["page"])}<th>{e(W["people"])}<th>{e(W["round"])}</tr>')
@@ -211,8 +216,8 @@ def page(data):
             out.append('</table>')
         elif ok:
             out.append(f'<small>{e(W["nobody"])}</small>')
-        out.append(f'<div><small><a href="/desk/inst/{s["k"]}" target="_top">{e(W["each"])}</a>　'
-                   f'<a href="{e(s["admin"])}" target="_top">{e(W["admin"])}</a></small></div></div>')
+        out.append(f'<div><a class="btn" href="/desk/inst/{s["k"]}" target="_top">{e(W["each"])}</a>'
+                   f'<a class="btn" href="{e(s["admin"])}" target="_top">{e(W["admin"])}</a></div></div>')
     out.append('</div>')
     return ''.join(out)
 
@@ -250,15 +255,15 @@ def page_one(k, sort):
     head = (f'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="10">'
             f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{e(W["title"])}</title>'
             f'<style>{CSS}</style><h1>{e(W["no"].format(k=k))}　{e(INST[k]["session_config"])}</h1>')
-    links = (f'<a href="/desk" target="_top">{e(W["back"])}</a>　<a href="/desk/open/{k}" target="_top">{e(W["admin"])}</a>'
-             if PUBLIC else f'<a href="/desk" target="_top">{e(W["back"])}</a>')
+    links = f'<a class="btn" href="/desk" target="_top">{e(W["back"])}</a>' + (
+        f'<a class="btn" href="/desk/open/{k}" target="_top">{e(W["admin"])}</a>' if PUBLIC else '')
     try:
         d = one(k)
     except Exception as err:  # show the page even if the database cannot be read
-        return head + f'<small>{links}</small><p class="w">{e(W["error"])}（{e(type(err).__name__)}）</p>'
+        return head + f'{links}<p class="w">{e(W["error"])}（{e(type(err).__name__)}）</p>'
     s, rows = d['summary'], sorted(d['rows'], key=SORTS[sort])
     tile = lambda name, value: f'<div>{e(name)}<b>{value}</b></div>'   # noqa: E731
-    out = [head, f'<small>{e(W["at"].format(t=clock(d["t"])))}　{links}</small><div class="k">',
+    out = [head, f'<small>{e(W["at"].format(t=clock(d["t"])))}</small>　{links}<div class="k">',
            tile(W['started'], s['started']), tile(W['playing'], s['playing']), tile(W['waiting'], s['waiting']),
            tile(W['stale'], s['stale']), tile(W['finished'], s['finished'])]
     out += [tile(title, n) for title, n in s['counts'].items()]
