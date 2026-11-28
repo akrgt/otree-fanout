@@ -119,9 +119,9 @@ WORDS = dict(
             nobody='いまページにいる人はいません', error='データベースを読めません',
             export='すべての条件のデータをダウンロード（zip）', busy='ほかのダウンロードが進行中です．1分ほど待って，もう一度押してください．',
             each='参加者ごと', back='全体に戻る', notyet='未開始の席', label='ラベル', state='状態',
-            app='アプリ', group='組', onpage='このページにいる時間', idle='最後の通信', ago='{t} 前', progress='進み具合',
+            app='アプリ', group='グループ', onpage='このページにいる時間', idle='最後の通信', ago='{t} 前', progress='進み具合',
             marks='印', sort='並び順', s_watch='注意が要る順', s_label='ラベル', s_page='進み具合',
-            s_group='組', members='人数', longest='通信がない最長の時間', groups='組ごと',
+            s_group='グループ', members='人数', longest='通信がない最長の時間', groups='グループごと',
             apps='アプリごと（最後のページに着いていない人）', participants='開始した参加者', nostart='まだ誰も開始していません',
             st=dict(playing='進行中', waiting='待機ページ', stale='操作なし', finished='最後のページ')))
 DASH = STATE.get('dashboard', {})
