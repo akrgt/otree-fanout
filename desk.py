@@ -3,6 +3,7 @@
   /join?participant_label=X   send the participant to an oTree server; the same label always returns to the same one
   /room/<name>?participant_label=X   same as /join (so that ordinary oTree room links can be handed out)
   /desk                       head counts for every server (refreshes every few seconds)
+  /desk/inst/<k>              one row per participant of oTree server k (page, round, group, time since the last request)
   /status.json                the same as JSON
   /desk/export.zip            the data of every server in one zip (always asks for the admin password)
 
@@ -30,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fanout import MESSAGES, collect_export, port_open, summarize  # noqa: E402
+from fanout import MESSAGES, collect_export, detail, port_open, summarize  # noqa: E402
 
 STATE_PATH = Path(sys.argv[1])
 STATE = json.loads(STATE_PATH.read_text())
@@ -51,6 +52,7 @@ if BY_LABEL:
         for _l in Path(_i['label_file']).read_text().split():
             LABELS[_l] = _i['k']
 CACHE = dict(t=0, data=None)
+CACHE_D = {}   # oTree number -> (time, rows of the per-participant page)
 EXPORTING = threading.Lock()   # one download of the data at a time
 
 
@@ -102,14 +104,26 @@ WORDS = dict(
             revived='restarted {n} times', disk='Free disk', no='No. {k}', target='target {n}', reached='target reached',
             down='NOT ANSWERING', admin='admin pages', page='Current page', people='People', round='Round',
             nobody='Nobody is on a page now.', error='database could not be read',
-            export='Download the data of all servers (zip)', busy='A download is already running. Try again in a minute.'),
+            export='Download the data of all servers (zip)', busy='A download is already running. Try again in a minute.',
+            each='each participant', back='all servers', notyet='Seats not started', label='Label', state='State',
+            app='App', group='Group', onpage='On this page', idle='Last request', ago='{t} ago', progress='Progress',
+            marks='Marks', sort='Order', s_watch='needs attention first', s_label='label', s_page='progress',
+            s_group='group', members='People', longest='Longest without a request', groups='Groups',
+            participants='Participants who have started', nostart='Nobody has started yet.',
+            st=dict(playing='active', waiting='wait page', stale='no request', finished='last page')),
     ja=dict(title='実験の状況', at='{t} 時点（10秒ごとに更新）', started='開始した人', seats='席 {n}',
             playing='進行中', waiting='待機ページ', stale='90秒操作なし', finished='最後のページまで進んだ人',
             servers='動いている oTree', load='負荷 {x}', watch='見張り', on='動作中', off='止まっています',
             revived='復帰 {n} 回', disk='ディスクの空き', no='{k}番', target='目安 {n}', reached='募集を止める目安に到達',
             down='応答なし', admin='管理画面', page='いまのページ', people='人数', round='ラウンド',
             nobody='いまページにいる人はいません', error='データベースを読めません',
-            export='すべての条件のデータをダウンロード（zip）', busy='ほかのダウンロードが進行中です．1分ほど待って，もう一度押してください．'))
+            export='すべての条件のデータをダウンロード（zip）', busy='ほかのダウンロードが進行中です．1分ほど待って，もう一度押してください．',
+            each='参加者ごと', back='全体に戻る', notyet='未開始の席', label='ラベル', state='状態',
+            app='アプリ', group='組', onpage='このページにいる時間', idle='最後の通信', ago='{t} 前', progress='進み具合',
+            marks='印', sort='並び順', s_watch='注意が要る順', s_label='ラベル', s_page='進み具合',
+            s_group='組', members='人数', longest='通信がない最長の時間', groups='組ごと',
+            participants='開始した参加者', nostart='まだ誰も開始していません',
+            st=dict(playing='進行中', waiting='待機ページ', stale='操作なし', finished='最後のページ')))
 DASH = STATE.get('dashboard', {})
 W = {**WORDS.get(DASH.get('language', 'en'), WORDS['en']), **({'title': DASH['title']} if DASH.get('title') else {})}
 CSS = ('body{font:15px/1.5 -apple-system,"Hiragino Sans",sans-serif;margin:16px;color:#222;background:#fafafa}'
@@ -120,7 +134,10 @@ CSS = ('body{font:15px/1.5 -apple-system,"Hiragino Sans",sans-serif;margin:16px;
        '.c.ng{border:2px solid #c00}table{border-collapse:collapse;width:100%;font-size:13px}'
        'td,th{padding:2px 4px;text-align:right}td:first-child,th:first-child{text-align:left}'
        '.b{height:8px;background:#e6e6e6;border-radius:4px;overflow:hidden;margin:3px 0 6px}.b div{height:100%}'
-       '.w{color:#c00;font-weight:600}small{color:#777}.s span{margin-right:12px;white-space:nowrap}a{color:#0E27F5}')
+       '.w{color:#c00;font-weight:600}small{color:#777}.s span{margin-right:12px;white-space:nowrap}a{color:#0E27F5}'
+       '.d{background:#fff;border:1px solid #ddd;border-radius:8px;padding:10px;margin:10px 0;overflow-x:auto}'
+       '.d h2{font-size:15px;margin:0 0 6px}.d td,.d th{text-align:left;padding:3px 8px;white-space:nowrap}'
+       '.d th{border-bottom:1px solid #ddd}.d td.n,.d th.n{text-align:right}.d tr.fin td{color:#999}')
 
 
 def clock(t):
@@ -194,8 +211,101 @@ def page(data):
             out.append('</table>')
         elif ok:
             out.append(f'<small>{e(W["nobody"])}</small>')
-        out.append(f'<div><small><a href="{e(s["admin"])}" target="_top">{e(W["admin"])}</a></small></div></div>')
+        out.append(f'<div><small><a href="/desk/inst/{s["k"]}" target="_top">{e(W["each"])}</a>　'
+                   f'<a href="{e(s["admin"])}" target="_top">{e(W["admin"])}</a></small></div></div>')
     out.append('</div>')
+    return ''.join(out)
+
+
+def span(sec):
+    """Seconds as m:ss (or h:mm:ss)."""
+    if sec is None:
+        return ''
+    sec = max(0, int(sec))
+    return f'{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}' if sec >= 3600 else f'{sec // 60}:{sec % 60:02d}'
+
+
+def one(k):
+    """Rows of the per-participant page of oTree server k (read at most every 2 seconds)."""
+    with LOCK:
+        got = CACHE_D.get(k)
+        if got and time.time() - got[0] < 2:
+            return got[1]
+    d = detail(INST[k], count=DASH.get('count'), columns=DASH.get('columns'))
+    with LOCK:
+        CACHE_D[k] = (time.time(), d)
+    return d
+
+
+SORTS = dict(watch=lambda r: (['stale', 'waiting', 'playing', 'finished'].index(r['state']), -(r['idle'] or 0)),
+             label=lambda r: r['label'],
+             page=lambda r: (r['index'] or 0, r['label']),
+             group=lambda r: (r['app'], r['group'] is None, r['group'] or 0, r['member'] or 0))
+
+
+def page_one(k, sort):
+    e = html.escape
+    cut = lambda x: e(str(x)[:60])   # noqa: E731  (labels and participant.vars come from outside)
+    sort = sort if sort in SORTS else 'watch'
+    head = (f'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="10">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{e(W["title"])}</title>'
+            f'<style>{CSS}</style><h1>{e(W["no"].format(k=k))}　{e(INST[k]["session_config"])}</h1>')
+    links = (f'<a href="/desk" target="_top">{e(W["back"])}</a>　<a href="/desk/open/{k}" target="_top">{e(W["admin"])}</a>'
+             if PUBLIC else f'<a href="/desk" target="_top">{e(W["back"])}</a>')
+    try:
+        d = one(k)
+    except Exception as err:  # show the page even if the database cannot be read
+        return head + f'<small>{links}</small><p class="w">{e(W["error"])}（{e(type(err).__name__)}）</p>'
+    s, rows = d['summary'], sorted(d['rows'], key=SORTS[sort])
+    tile = lambda name, value: f'<div>{e(name)}<b>{value}</b></div>'   # noqa: E731
+    out = [head, f'<small>{e(W["at"].format(t=clock(d["t"])))}　{links}</small><div class="k">',
+           tile(W['started'], s['started']), tile(W['playing'], s['playing']), tile(W['waiting'], s['waiting']),
+           tile(W['stale'], s['stale']), tile(W['finished'], s['finished'])]
+    out += [tile(title, n) for title, n in s['counts'].items()]
+    out += [tile(W['notyet'], s['slots'] - s['started']), '</div>']
+    if not rows:
+        return ''.join(out) + f'<p><small>{e(W["nostart"])}</small></p>'
+    if d['grouped']:   # one row per group of the app and round its members are in now
+        groups = {}
+        for r in rows:
+            if r['group'] is not None and r['state'] != 'finished':
+                groups.setdefault((r['app'], r['group']), []).append(r)
+        if groups:
+            out.append(f'<div class="d"><h2>{e(W["groups"])}</h2><table><tr><th>{e(W["app"])}<th class="n">{e(W["group"])}'
+                       f'<th class="n">{e(W["members"])}<th class="n">{e(W["round"])}<th>{e(W["page"])}'
+                       f'<th class="n">{e(W["longest"])}</tr>')
+            for (app, g), members in sorted(groups.items()):
+                lo, hi = min(m['round'] for m in members), max(m['round'] for m in members)
+                pages = {}
+                for m in members:
+                    pages[m['page']] = pages.get(m['page'], 0) + 1
+                worst = max((m['idle'] or 0) for m in members)
+                bad = any(m['state'] == 'stale' for m in members)
+                out.append(f'<tr><td>{cut(app)}<td class="n">{g}<td class="n">{len(members)}'
+                           f'<td class="n">{lo if lo == hi else f"{lo}–{hi}"}'
+                           f'<td>{"，".join(f"{cut(name)} {n}" for name, n in sorted(pages.items()))}'
+                           f'<td class="n{" w" if bad else ""}">{span(worst)}</tr>')
+            out.append('</table></div>')
+    extra = list(DASH.get('columns', {}))
+    order = '　'.join(f'<b>{e(W["s_" + key])}</b>' if key == sort else
+                      f'<a href="/desk/inst/{k}?sort={key}">{e(W["s_" + key])}</a>' for key in SORTS)
+    out.append(f'<div class="d"><h2>{e(W["participants"])}　<small>{e(W["sort"])}：{order}</small></h2><table><tr>'
+               f'<th>{e(W["label"])}<th>{e(W["state"])}<th>{e(W["app"])}<th>{e(W["page"])}<th class="n">{e(W["round"])}'
+               + (f'<th class="n">{e(W["group"])}' if d['grouped'] else '') +
+               f'<th class="n">{e(W["onpage"])}<th class="n">{e(W["idle"])}<th class="n">{e(W["progress"])}'
+               + (f'<th>{e(W["marks"])}' if s['counts'] else '') + ''.join(f'<th>{cut(t)}' for t in extra) + '</tr>')
+    for r in rows:
+        fin, stale = r['state'] == 'finished', r['state'] == 'stale'
+        out.append(f'<tr class="{"fin" if fin else ""}"><td>{cut(r["label"] or r["code"])}'
+                   f'<td class="{"w" if stale else ""}">{e(W["st"][r["state"]])}<td>{cut(r["app"])}<td>{cut(r["page"])}'
+                   f'<td class="n">{r["round"] or ""}'
+                   + (f'<td class="n">{"" if r["group"] is None else r["group"]}' if d['grouped'] else '') +
+                   f'<td class="n">{"" if fin else span(r["on_page"])}'
+                   f'<td class="n{" w" if stale else ""}">{e(W["ago"].format(t=span(r["idle"]))) if r["idle"] is not None else ""}'
+                   f'<td class="n">{r["index"]} / {r["max_index"]}'
+                   + (f'<td>{"，".join(cut(m) for m in r["marks"])}' if s['counts'] else '')
+                   + ''.join(f'<td>{"" if r["extra"].get(t) is None else cut(r["extra"][t])}' for t in extra) + '</tr>')
+    out.append('</table></div>')
     return ''.join(out)
 
 
@@ -284,6 +394,9 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, json.dumps(status(), ensure_ascii=False), 'application/json')
         if u.path in ('/', '/desk'):
             return self.send(200, page(status()))
+        m = re.fullmatch(r'/desk/inst/(\d+)', u.path)
+        if m and int(m.group(1)) in INST:
+            return self.send(200, page_one(int(m.group(1)), (urllib.parse.parse_qs(u.query).get('sort') or [''])[0]))
         m = re.fullmatch(r'/desk/open/(\d+)', u.path)
         if m and int(m.group(1)) in INST:  # go to that oTree server's admin pages (switch the cookie, then redirect)
             k = int(m.group(1))

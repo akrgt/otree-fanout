@@ -10,6 +10,7 @@ session, and a small front desk sends each participant to one of them.
   python fanout.py revive fanout.toml   # restart any oTree server that has died, keeping its data (PostgreSQL only)
   python fanout.py watch  fanout.toml   # keep checking, and revive automatically (runs until stopped)
   python fanout.py backup fanout.toml   # copy every server's database once, straight from the database
+  python fanout.py desk   fanout.toml   # restart the front desk only (takes [dashboard] and [messages] again)
 
 Keep run_dir outside synced folders (Dropbox etc.).
 """
@@ -285,6 +286,10 @@ def up(cfg):
     p = subprocess.Popen([sys.executable, str(HERE / 'desk.py'), str(state_path(cfg)), cfg['host'],
                           str(cfg['desk_port'])], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     state['desk_pgid'] = p.pid
+    for _ in range(40):   # return only when the front desk answers
+        if port_open(state['desk_url']):
+            break
+        time.sleep(0.25)
     state.pop('starting')
     state_path(cfg).write_text(json.dumps(state, indent=1))
     base = (cfg.get('public_url') or state['desk_url']).rstrip('/')
@@ -396,6 +401,23 @@ def revive_desk(cfg, st):
             return True
         time.sleep(0.25)
     return False
+
+
+def restart_desk(cfg):
+    """Restart the front desk only, so that it takes [dashboard] and [messages] from the config again.
+    The oTree servers are not touched. People who arrive during the restart (well under a second) see the
+    proxy's "down" page or an error and can open their link again."""
+    st = read_state(cfg)
+    if st.get('stopped'):
+        sys.exit('This run was stopped by "down"; use "revive" (same data) or "up" (new, empty databases).')
+    st.update(dashboard=cfg.get('dashboard', {}), messages=cfg['messages'], starting=True)  # the watcher keeps off
+    state_path(cfg).write_text(json.dumps(st, indent=1))
+    try:
+        ok = revive_desk(cfg, st)
+    finally:
+        st.pop('starting', None)
+        state_path(cfg).write_text(json.dumps(st, indent=1))
+    print('The front desk is running again with the settings of the config.' if ok else 'DID NOT START, see desk.log')
 
 
 def revive(cfg):
@@ -621,26 +643,43 @@ def down(cfg):
 
 
 PARTICIPANT_SQL = ('select label, code, visited, _index_in_pages, _max_page_index, _current_app_name, '
-                   '_current_page_name, _round_number, is_on_wait_page, _last_request_timestamp, _vars '
-                   'from otree_participant')
+                   '_current_page_name, _round_number, is_on_wait_page, _last_request_timestamp, _vars, '
+                   'id, _last_page_timestamp, _gbat_page_index, _gbat_grouped from otree_participant')
+PARTICIPANT_COLS = ['label', 'code', 'visited', 'index', 'max_index', 'app', 'page', 'round', 'waiting', 'last', 'vars',
+                    'id', 'page_since', 'gbat_index', 'gbat_grouped']
 
 
-def read_participants(inst):
-    """Read one oTree server's participant table directly and read-only (does not go through oTree's global lock)."""
-    cols = ['label', 'code', 'visited', 'index', 'max_index', 'app', 'page', 'round', 'waiting', 'last', 'vars']
-    if inst.get('db_url'):
-        import sqlalchemy
-        eng = sqlalchemy.create_engine(inst['db_url'])
-        with eng.connect() as c:
-            rows = c.execute(sqlalchemy.text(PARTICIPANT_SQL)).fetchall()
-        eng.dispose()
-    else:
-        con = sqlite3.connect(f"file:{inst['dir']}/db.sqlite3?mode=ro", uri=True, timeout=2)
-        try:
-            rows = con.execute(PARTICIPANT_SQL).fetchall()
-        finally:
-            con.close()
-    return [dict(zip(cols, r)) for r in rows]
+class Reader:
+    """One read-only connection to one oTree server's database (does not go through oTree's global lock)."""
+
+    def __init__(self, inst):
+        if inst.get('db_url'):
+            import sqlalchemy
+            self.eng = sqlalchemy.create_engine(inst['db_url'])
+            self.con = self.eng.connect()
+            self.text = sqlalchemy.text
+        else:
+            self.eng = None
+            self.con = sqlite3.connect(f"file:{inst['dir']}/db.sqlite3?mode=ro", uri=True, timeout=2)
+
+    def rows(self, sql):
+        return self.con.execute(self.text(sql) if self.eng else sql).fetchall()
+
+    def close(self):
+        self.con.close()
+        if self.eng:
+            self.eng.dispose()
+
+
+def read_participants(inst, reader=None):
+    """Read one oTree server's participant table directly and read-only."""
+    r = reader or Reader(inst)
+    try:
+        rows = r.rows(PARTICIPANT_SQL)
+    finally:
+        if not reader:
+            r.close()
+    return [dict(zip(PARTICIPANT_COLS, row)) for row in rows]
 
 
 def participant_vars(raw):
@@ -651,11 +690,27 @@ def participant_vars(raw):
         return {}
 
 
-def summarize(inst, stale_after=90, count=None):
+def state_of(p, now, stale_after=90):
+    """Where a participant who has started is: 'finished', 'stale' (no request for stale_after seconds),
+    'waiting' (on a wait page) or 'playing'. The overview and the per-participant page both use this."""
+    if p['index'] >= p['max_index']:
+        return 'finished'
+    if p['last'] and now - p['last'] > stale_after:
+        return 'stale'
+    return 'waiting' if p['waiting'] else 'playing'
+
+
+def marked(v, rule):
+    """[dashboard.count] rule 'key' (true when participant.vars[key] is true) or 'key=value'."""
+    key, eq, want = rule.partition('=')
+    return (str(v.get(key)) == want) if eq else bool(v.get(key))
+
+
+def summarize(inst, stale_after=90, count=None, participants=None):
     """Head counts for one oTree server. count = {title: 'key' or 'key=value'} also counts the participants
     whose participant.vars[key] is true (or equals value); see [dashboard.count] in the config."""
     now = time.time()
-    ps = read_participants(inst)
+    ps = read_participants(inst) if participants is None else participants
     s = dict(k=inst['k'], session_config=inst['session_config'], slots=len(ps), started=0, finished=0,
              waiting=0, playing=0, stale=0, pages={}, rounds={}, counts={c: 0 for c in count or {}})
     for p in ps:
@@ -665,23 +720,72 @@ def summarize(inst, stale_after=90, count=None):
         if count:
             v = participant_vars(p['vars'])
             for title, rule in count.items():
-                key, eq, want = rule.partition('=')
-                if (str(v.get(key)) == want) if eq else v.get(key):
+                if marked(v, rule):
                     s['counts'][title] += 1
-        if p['index'] >= p['max_index']:
-            s['finished'] += 1
+        state = state_of(p, now, stale_after)
+        s[state] += 1
+        if state == 'finished':
             continue
-        if p['last'] and now - p['last'] > stale_after:
-            s['stale'] += 1
-        elif p['waiting']:
-            s['waiting'] += 1
-        else:
-            s['playing'] += 1
         name = f"{p['app']}/{p['page']}"
         s['pages'][name] = s['pages'].get(name, 0) + 1
         r = s['rounds'].setdefault(name, [p['round'], p['round']])
         r[0], r[1] = min(r[0], p['round']), max(r[1], p['round'])
     return s
+
+
+def read_groups(reader, participants):
+    """{participant id: (group number, id in group)} for the app and round each participant is in now,
+    read from oTree's own tables <app>_player and <app>_group. A participant who is still waiting to be
+    grouped by arrival time has no entry, and neither has anyone in an app whose round has a single group
+    for everyone (an app without groups). Returns {} if the tables cannot be read."""
+    want = {}
+    for p in participants:
+        if p['visited'] and p['app'] and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', p['app']) and p['round']:
+            if p['gbat_index'] == p['index'] and not p['gbat_grouped']:
+                continue   # on a group_by_arrival_time wait page and not grouped yet: the stored group is a placeholder
+            want.setdefault(p['app'], {}).setdefault(int(p['round']), set()).add(p['id'])
+    out = {}
+    for app, rounds in want.items():
+        try:
+            rows = reader.rows(f'select p.participant_id, p.round_number, g.id_in_subsession, p.id_in_group '
+                               f'from {app}_player p join {app}_group g on g.id = p.group_id '
+                               f'where p.round_number in ({",".join(str(r) for r in sorted(rounds))})')
+        except Exception:
+            continue
+        several = {}   # round -> group numbers; a round with one group for everyone is an app without groups
+        for pid, rnd, group, member in rows:
+            several.setdefault(rnd, set()).add(group)
+        for pid, rnd, group, member in rows:
+            if pid in rounds.get(rnd, ()) and len(several[rnd]) > 1:
+                out[pid] = (group, member)
+    return out
+
+
+def detail(inst, stale_after=90, count=None, columns=None):
+    """One row per participant who has started, for the per-participant page of the front desk.
+    count: the marks of [dashboard.count]; columns = {title: participant.vars key} adds columns ([dashboard.columns]).
+    Returns dict(summary=..., rows=[...]); the summary is made from the same read, so the numbers agree."""
+    now = time.time()
+    reader = Reader(inst)
+    try:
+        ps = read_participants(inst, reader)
+        groups = read_groups(reader, ps)
+    finally:
+        reader.close()
+    rows = []
+    for p in ps:
+        if not p['visited']:
+            continue
+        v = participant_vars(p['vars']) if (count or columns) else {}
+        g = groups.get(p['id'])
+        rows.append(dict(label=p['label'] or '', code=p['code'], state=state_of(p, now, stale_after), app=p['app'] or '',
+                         page=p['page'] or '', round=p['round'], index=p['index'], max_index=p['max_index'],
+                         group=g[0] if g else None, member=g[1] if g else None,
+                         idle=int(now - p['last']) if p['last'] else None,
+                         on_page=int(now - p['page_since']) if p['page_since'] else None,
+                         marks=[title for title, rule in (count or {}).items() if marked(v, rule)],
+                         extra={title: v.get(key) for title, key in (columns or {}).items()}))
+    return dict(summary=summarize(inst, stale_after, count, ps), rows=rows, grouped=bool(groups), t=now)
 
 
 def status(cfg):
@@ -728,8 +832,8 @@ def export(cfg):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] not in ('up', 'down', 'status', 'export', 'revive', 'watch', 'backup'):
+    if len(sys.argv) != 3 or sys.argv[1] not in ('up', 'down', 'status', 'export', 'revive', 'watch', 'backup', 'desk'):
         sys.exit(__doc__)
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))  # so that "finally" blocks run when stopped
     {'up': up, 'down': down, 'status': status, 'export': export, 'revive': revive,
-     'watch': watch, 'backup': backup_once}[sys.argv[1]](load(sys.argv[2]))
+     'watch': watch, 'backup': backup_once, 'desk': restart_desk}[sys.argv[1]](load(sys.argv[2]))

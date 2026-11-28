@@ -198,7 +198,24 @@ target = 240                 # oTree 1個あたりの募集の目安：棒で進
 [dashboard.count]            # participant.vars の印で数える追加の人数：真のとき，または値が等しいとき
 "離脱" = "dropped_out"
 "マッチング不成立" = "cancellation_reason=initial_matching_timeout"
+
+[dashboard.columns]          # 参加者ごとのページに足す列：見出し = participant.vars のキー
+"離脱したラウンド" = "dropped_round"
 ```
+
+### 参加者ごとの行
+
+各カードの「参加者ごと」から，oTree 1個ぶんのページ `/desk/inst/<k>` が開きます．開始した参加者ごとに1行で，ラベル，状態（進行中・待機ページ・操作なし・最後のページ），アプリ，ページ，ラウンド，組，いまのページにいる時間，最後の通信からの時間，ページの進み具合が並びます．`[dashboard.count]` の印と，`[dashboard.columns]` に書いた列も出ます．その上には組ごとの行があり，組の人がいるラウンドとページ，通信がない最長の時間が分かります．行は，注意が要る順（既定）・ラベル・進み具合・組で並べ替えられます．10秒ごとに更新され，データベースを読むだけです．どの oTree アプリでも，設定なしで使えます．
+
+組は，その人がいまいるアプリとラウンドの組で，oTree 自身の表から読みます．到着順の組み分けを待っているあいだと，全員が1つの組になっているラウンド（組のないアプリ）では，空欄にします．開始していない席は，行にせず数だけ出します．
+
+`up` は `[dashboard]` と `[messages]` を実行の記録に写します．実験を動かしたまま変えるには，設定を書き換えてから，受付だけを立ち上げ直します．
+
+```sh
+python fanout.py desk my_study.toml
+```
+
+oTree には触れません．その瞬間（1秒未満）に入ってきた人にはエラーが出ますが，リンクを開き直せば入れます．
 
 ## 止まったときの復帰
 
@@ -251,8 +268,8 @@ WantedBy=multi-user.target
 
 | ファイル | 役割 |
 |---|---|
-| `fanout.py` | `up`・`status`・`export`・`down`・`revive`・`watch` の命令 |
-| `desk.py` | 受付（参加者を oTree へ振り分ける）と一覧ページ |
+| `fanout.py` | `up`・`status`・`export`・`down`・`revive`・`watch`・`backup`・`desk` の命令 |
+| `desk.py` | 受付（参加者を oTree へ振り分ける），一覧ページ，参加者ごとのページ |
 | `deploy/setup_ubuntu.sh` | サーバーの準備（1回だけ） |
 | `fanout.toml` | 付属の例のための設定 |
 | `example_project/` | 試すための小さな公共財ゲーム |

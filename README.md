@@ -304,7 +304,35 @@ target = 240                 # recruiting target per server: a progress bar, and
 [dashboard.count]            # extra head counts from participant.vars: true, or equal to a value
 "Dropped out" = "dropped_out"
 "No group formed" = "cancellation_reason=initial_matching_timeout"
+
+[dashboard.columns]          # extra columns on the per-participant page: title = participant.vars key
+"Dropped in round" = "dropped_round"
 ```
+
+### One row per participant
+
+Each card links to `/desk/inst/<k>` ("each participant"), the page of one oTree server. It has one
+row per participant who has started: label, state (active, wait page, no request, last page), app,
+page, round, group, time on the current page, time since the last request, and how far through the
+pages they are. Marks from `[dashboard.count]` and the columns of `[dashboard.columns]` are added.
+Above it is one row per group, with the rounds and pages its members are on and the longest time any
+of them has gone without a request. The rows can be ordered by attention needed (default), label,
+progress, or group. The page refreshes every ten seconds and only reads the database; it works with
+any oTree app and needs no settings.
+
+The group is the group of the app and round the participant is in now, read from oTree's own
+tables. It is left empty while a participant waits to be grouped by arrival time, and in an app
+whose round has one group for everyone. Seats that have not been started are counted, not listed.
+
+`up` copies `[dashboard]` and `[messages]` into the run. To change them while a study is running,
+edit the config and restart the front desk only:
+
+```sh
+python fanout.py desk my_study.toml
+```
+
+The oTree servers are not touched. Someone who arrives in that instant (well under a second) gets
+an error and can open the link again.
 
 ## Keeping servers alive
 
@@ -407,8 +435,8 @@ a starting point for writing the same for your pages.
 
 | File | Purpose |
 |---|---|
-| `fanout.py` | the commands `up`, `status`, `export`, `down`, `revive`, `watch` |
-| `desk.py` | the front desk (assigns participants to servers) and the overview page |
+| `fanout.py` | the commands `up`, `status`, `export`, `down`, `revive`, `watch`, `backup`, `desk` |
+| `desk.py` | the front desk (assigns participants to servers), the overview page and the per-participant pages |
 | `deploy/setup_ubuntu.sh` | one-time server setup |
 | `fanout.toml` | example config for the bundled example |
 | `example_project/` | a small public goods game for trying things out |
