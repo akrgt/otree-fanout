@@ -748,7 +748,7 @@ def read_groups(reader, participants):
     for app, rounds in want.items():
         try:
             rows = reader.rows(f'select p.participant_id, p.round_number, g.id_in_subsession, p.id_in_group '
-                               f'from {app}_player p join {app}_group g on g.id = p.group_id '
+                               f'from "{app}_player" p join "{app}_group" g on g.id = p.group_id '   # quoted: app names may have capitals
                                f'where p.round_number in ({",".join(str(r) for r in sorted(rounds))})')
         except Exception:
             continue

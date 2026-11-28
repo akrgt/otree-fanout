@@ -109,7 +109,7 @@ WORDS = dict(
             app='App', group='Group', onpage='On this page', idle='Last request', ago='{t} ago', progress='Progress',
             marks='Marks', sort='Order', s_watch='needs attention first', s_label='label', s_page='progress',
             s_group='group', members='People', longest='Longest without a request', groups='Groups',
-            participants='Participants who have started', nostart='Nobody has started yet.',
+            apps='Apps (people who have not reached the last page)', participants='Participants who have started', nostart='Nobody has started yet.',
             st=dict(playing='active', waiting='wait page', stale='no request', finished='last page')),
     ja=dict(title='実験の状況', at='{t} 時点（10秒ごとに更新）', started='開始した人', seats='席 {n}',
             playing='進行中', waiting='待機ページ', stale='90秒操作なし', finished='最後のページまで進んだ人',
@@ -122,7 +122,7 @@ WORDS = dict(
             app='アプリ', group='組', onpage='このページにいる時間', idle='最後の通信', ago='{t} 前', progress='進み具合',
             marks='印', sort='並び順', s_watch='注意が要る順', s_label='ラベル', s_page='進み具合',
             s_group='組', members='人数', longest='通信がない最長の時間', groups='組ごと',
-            participants='開始した参加者', nostart='まだ誰も開始していません',
+            apps='アプリごと（最後のページに着いていない人）', participants='開始した参加者', nostart='まだ誰も開始していません',
             st=dict(playing='進行中', waiting='待機ページ', stale='操作なし', finished='最後のページ')))
 DASH = STATE.get('dashboard', {})
 W = {**WORDS.get(DASH.get('language', 'en'), WORDS['en']), **({'title': DASH['title']} if DASH.get('title') else {})}
@@ -265,6 +265,17 @@ def page_one(k, sort):
     out += [tile(W['notyet'], s['slots'] - s['started']), '</div>']
     if not rows:
         return ''.join(out) + f'<p><small>{e(W["nostart"])}</small></p>'
+    apps = {}   # app -> people in each state (those who have not reached the last page), in the order of the pages
+    for r in sorted(d['rows'], key=lambda r: r['index'] or 0):
+        if r['state'] != 'finished':
+            apps.setdefault(r['app'], dict(playing=0, waiting=0, stale=0))[r['state']] += 1
+    if apps:
+        out.append(f'<div class="d"><h2>{e(W["apps"])}</h2><table><tr><th>{e(W["app"])}<th class="n">{e(W["people"])}'
+                   f'<th class="n">{e(W["playing"])}<th class="n">{e(W["waiting"])}<th class="n">{e(W["stale"])}</tr>')
+        for app, n in apps.items():
+            out.append(f'<tr><td>{cut(app)}<td class="n">{sum(n.values())}<td class="n">{n["playing"]}'
+                       f'<td class="n">{n["waiting"]}<td class="n{" w" if n["stale"] else ""}">{n["stale"]}</tr>')
+        out.append('</table></div>')
     if d['grouped']:   # one row per group of the app and round its members are in now
         groups = {}
         for r in rows:
