@@ -73,11 +73,33 @@ def load(path):
         cfg['admin_password'] = os.path.expandvars(cfg['admin_password'])
         if '${' in cfg['admin_password'] or len(cfg['admin_password']) < 8:
             sys.exit('admin_password: the environment variable is not set, or the password is shorter than 8 characters')
+    for spec in cfg.get('instance', []):
+        spec['cpu'] = cores(spec.get('cpu'))
     if cfg.get('database_url'):  # environment variables such as ${FANOUT_DB_PASSWORD} keep the password out of the file
         cfg['database_url'] = os.path.expandvars(cfg['database_url'])
         if '${' in cfg['database_url']:
             sys.exit('database_url refers to an environment variable that is not set')
     return cfg
+
+
+def cores(value):
+    """[[instance]] cpu = 3 or cpu = [2, 3]: the CPU cores this oTree server may run on (Linux only).
+    Returns a sorted list, or [] when not set."""
+    if value is None or value == []:
+        return []
+    got = sorted({value} if isinstance(value, int) else set(value))
+    if not hasattr(os, 'sched_setaffinity'):
+        sys.exit('cpu (choosing the cores of an oTree server) works on Linux only')
+    usable = os.sched_getaffinity(0)
+    bad = [c for c in got if not isinstance(c, int) or c not in usable]
+    if bad:
+        sys.exit(f'cpu: core {bad[0]} does not exist on this machine (cores here: {min(usable)} to {max(usable)})')
+    return got
+
+
+def pinned(cpus):
+    """preexec_fn for Popen: the new process (and what it starts, e.g. the timeout worker) runs on these cores."""
+    return (lambda: os.sched_setaffinity(0, cpus)) if cpus else None
 
 
 def state_path(cfg):
@@ -252,8 +274,9 @@ def up(cfg):
                        stdout=subprocess.DEVNULL)
         log = open(d / 'server.log', 'w')
         p = subprocess.Popen([cfg['otree'], 'prodserver', f"{cfg['host']}:{port}"], cwd=d, env=env,
-                             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        instances.append(dict(k=k, port=port, pgid=p.pid, dir=str(d), db_url=env.get('DATABASE_URL'),
+                             stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                             preexec_fn=pinned(spec['cpu']))
+        instances.append(dict(k=k, port=port, pgid=p.pid, dir=str(d), db_url=env.get('DATABASE_URL'), cpu=spec['cpu'],
                               session_config=spec['session_config'], n=spec['participants'],
                               url=f"http://{cfg['host']}:{port}", room=room,
                               label_file=str(label_file) if label_file else ''))
@@ -279,7 +302,8 @@ def up(cfg):
         r = json.loads(http(i['url'] + '/api/sessions', key, dict(
             session_config_name=i['session_config'], num_participants=i['n'], room_name=i['room'])))
         i['session_code'] = r['code']
-        print(f"oTree {i['k']}: {i['url']}  {i['session_config']}  {i['n']} participants  session {r['code']}")
+        print(f"oTree {i['k']}: {i['url']}  {i['session_config']}  {i['n']} participants  session {r['code']}"
+              + (f"  cores {','.join(map(str, i['cpu']))}" if i.get('cpu') else ''))
     state_path(cfg).write_text(json.dumps(state, indent=1))
 
     log = open(run / 'desk.log', 'w')
@@ -375,7 +399,8 @@ def revive_instance(cfg, st, i):
     log.write(f"\n---- revived by otree-fanout at {time.strftime('%Y-%m-%d %H:%M:%S')} ----\n")
     log.flush()
     p = subprocess.Popen([cfg['otree'], 'prodserver', f"{cfg['host']}:{i['port']}"], cwd=i['dir'], env=env,
-                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                         preexec_fn=pinned(i.get('cpu')))  # the cores chosen at "up" (cpu in the config)
     i['pgid'] = p.pid
     state_path(cfg).write_text(json.dumps(st, indent=1))
     for _ in range(120):

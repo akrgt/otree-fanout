@@ -159,6 +159,8 @@ public_url = "https://203.0.113.10"  # the address participants use; leave out w
 [[instance]]                         # one block per oTree server
 session_config = "condition_a"       # name of a session config in your settings.py
 participants = 240                   # number of seats (a multiple of your group size)
+# cpu = 3                            # run this server on these cores (Linux only; [2, 3] for several).
+                                     # Without it the operating system spreads the servers over the cores.
 
 [[instance]]
 session_config = "condition_b"

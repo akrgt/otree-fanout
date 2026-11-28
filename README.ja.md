@@ -111,6 +111,7 @@ public_url = "https://203.0.113.10"  # 参加者が使うアドレス．手元�
 [[instance]]                         # oTree 1個につき1つ
 session_config = "condition_a"       # settings.py のセッション設定の名前
 participants = 240                   # 席の数（グループの人数の倍数にする）
+# cpu = 3                            # この oTree を動かすコアを決める（Linux のみ・省くと OS が自動で振り分ける．[2, 3] のように複数も可）
 
 [[instance]]
 session_config = "condition_b"
