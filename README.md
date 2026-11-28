@@ -216,7 +216,9 @@ that is reported).
 python fanout.py backup my_study.toml      # one copy, now
 ```
 
-With an interval in the config, `watch` keeps copying. Each copy adds one line to
+With an interval in the config, `watch` keeps copying. If no participant has done anything since
+the last copy, no copy is made (an idle study does not pile up identical copies; the next one is
+made when a participant does something). Each copy adds one line to
 `<run_dir>/backup.log`; a failure is reported once in the watcher's log (and to `notify`).
 
 ```toml

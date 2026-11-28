@@ -547,15 +547,37 @@ def watch(cfg, every=3, max_revives=5, window=600, retry_every=60):
         held[key] = time.time()
         return True
 
+    def activity(st):
+        """What changes whenever a participant does anything: per server, how many have started, the time of
+        the last request and how far everyone is. Unchanged since the last copy = nothing new to copy."""
+        out = []
+        for i in st['instances']:
+            ps = read_participants(i)
+            out.append((sum(1 for p in ps if p['visited']), max((p['last'] or 0) for p in ps) if ps else 0,
+                        sum((p['index'] or 0) for p in ps)))
+        return out
+
     def backup_loop(every_s):
-        """Copy the databases every every_s seconds. One line per copy in backup.log; a failure is reported once."""
-        failing = False
+        """Copy the databases every every_s seconds, but only when a participant has done something since the
+        last copy (an idle study does not pile up identical copies). One line per copy in backup.log; a
+        failure is reported once."""
+        failing, copied, idle = False, None, False
         while True:
             time.sleep(every_s)
-            if current()[0] is None:
+            st = current()[0]
+            if st is None:
                 continue
             try:
+                now = activity(st)
+                if now == copied:
+                    if not idle:
+                        with open(run / 'backup.log', 'a') as f:
+                            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} no participant has done anything since the "
+                                    f"last copy; the next copy is made when one does\n")
+                    idle = True
+                    continue
                 out, size, sec = backup(cfg)
+                copied, idle = now, False
                 with open(run / 'backup.log', 'a') as f:
                     f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {out.name} {size / 1e6:.1f} MB {sec:.1f} s\n")
                 if failing:
