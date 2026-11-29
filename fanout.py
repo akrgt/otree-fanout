@@ -11,6 +11,10 @@ session, and a small front desk sends each participant to one of them.
   python fanout.py watch  fanout.toml   # keep checking, and revive automatically (runs until stopped)
   python fanout.py backup fanout.toml   # copy every server's database once, straight from the database
   python fanout.py desk   fanout.toml   # restart the front desk only (takes [dashboard] and [messages] again)
+  python fanout.py unit   fanout.toml   # write a systemd unit that runs "watch" on this config (for reboots)
+
+"up" refuses when a database already has participants ("revive" goes on with them);
+"up fanout.toml --fresh" starts over anyway, after copying those databases.
 
 Keep run_dir outside synced folders (Dropbox etc.).
 """
@@ -56,6 +60,7 @@ HOLD = '''            lb_try_duration 10s
 
 def load(path):
     cfg = tomllib.loads(Path(path).read_text(encoding='utf-8'))
+    cfg['config_path'] = Path(path).resolve()
     cfg['run_dir'] = Path(os.path.expanduser(cfg['run_dir']))
     cfg['project'] = (Path(path).resolve().parent / os.path.expanduser(cfg['project'])).resolve()
     cfg.setdefault('host', '127.0.0.1')
@@ -204,15 +209,53 @@ def caddyfile(cfg, instances):
     return '\n'.join(out)
 
 
-def up(cfg):
+def started_in_db(db_url):
+    """How many participants have opened their first page in this database (0 if oTree has never used it)."""
+    import sqlalchemy
+    eng = sqlalchemy.create_engine(db_url)
+    try:
+        with eng.connect() as con:  # dialect.has_table: in the SQLAlchemy of oTree 6 and in newer ones
+            if not eng.dialect.has_table(con, 'otree_participant'):
+                return 0
+            return con.execute(sqlalchemy.text('select count(*) from otree_participant where visited')).scalar()
+    finally:
+        eng.dispose()
+
+
+def up(cfg, fresh=False):
     run = cfg['run_dir']
     if state_path(cfg).exists() and any(group_members(i['pgid']) for i in read_state(cfg)['instances']):
         sys.exit('Already running. Run "down" first.')
+    # "up" empties each database (resetdb). A folder can be moved aside, a database cannot, so refuse when
+    # a database already has participants, unless --fresh is given; then copy it first.
+    used = {}
+    for k in range(1, len(cfg['instance']) + 1) if cfg.get('database_url') else []:
+        n = started_in_db(cfg['database_url'].format(k=k))
+        if n:
+            used[k] = n
+    if used and not fresh:
+        sys.exit('The databases already hold participants: '
+                 + ', '.join(f'oTree {k}: {n}' for k, n in used.items()) + '.\n'
+                 '"up" would erase them. To go on with the same data, run "revive".\n'
+                 'To start over anyway, add --fresh (each of these databases is copied first, '
+                 'into <run_dir>/backup/before_up_<time>/).')
     if run.exists():  # never delete the previous run; move it aside
         old = run.with_name(run.name + time.strftime('_old_%Y%m%d_%H%M%S'))
         run.rename(old)
         print(f'Previous run folder moved to: {old}')
     run.mkdir(parents=True)
+    if used:
+        out = run / 'backup' / time.strftime('before_up_%Y%m%d_%H%M%S')
+        out.mkdir(parents=True)
+        out.parent.chmod(0o700)
+        for k in used:
+            pg_dump_to(cfg, cfg['database_url'].format(k=k), out / f'inst{k}.pgc')
+        print(f'Copied the databases that had participants (oTree {", ".join(map(str, used))}) to: {out}')
+    other = units_watching_other(cfg)
+    if other:
+        print('Note: the systemd unit ' + ', '.join(f'{u} watches {c}' for u, c in other)
+              + f'.\n  If this study should come back by itself after a reboot, run: '
+              f'python fanout.py unit {cfg["config_path"]}')
     # A new admin password for every run, unless the config fixes one (admin_password = "${FANOUT_ADMIN_PASSWORD}")
     key, pw = secrets.token_urlsafe(24), cfg.get('admin_password') or secrets.token_urlsafe(12)
     instances = []
@@ -472,6 +515,82 @@ def revive(cfg):
         print('Everything answers; nothing was restarted.')
 
 
+def pg_dump_to(cfg, db_url, path):
+    """Copy one PostgreSQL database into a file (pg_dump's own format; pg_restore reads it)."""
+    from sqlalchemy.engine.url import make_url  # this path exists in old and new SQLAlchemy
+    u = make_url(db_url)
+    env = dict(os.environ)  # the password goes through the environment, not the command line
+    for name, v in (('PGHOST', u.query.get('host') or u.host), ('PGPORT', u.query.get('port') or u.port),
+                    ('PGUSER', u.username), ('PGPASSWORD', u.password), ('PGDATABASE', u.database)):
+        if v:
+            env[name] = str(v)
+    got = subprocess.run([os.path.expanduser(cfg.get('pg_dump', 'pg_dump')), '-Fc', '-f', str(path)],
+                         env=env, capture_output=True, text=True, timeout=600)
+    if got.returncode != 0:
+        raise RuntimeError(f"pg_dump failed for {u.database}: {got.stderr.strip()[-300:]}")
+
+
+UNIT_DIR = Path('/etc/systemd/system')
+UNIT_NAME = 'fanout-watch'
+
+
+def units_watching_other(cfg, where=UNIT_DIR):
+    """[(unit, config)] for systemd units that run "fanout.py watch" on a config other than this one."""
+    found = []
+    try:
+        files = sorted(where.glob('*.service'))
+    except OSError:
+        return found
+    for f in files:
+        try:
+            text = f.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        m = re.search(r'fanout\.py\s+watch\s+(\S+?)[\'"]?(\s|$)', text)
+        if not m:
+            continue
+        wd = re.search(r'^WorkingDirectory=(.+)$', text, re.M)
+        conf = Path(os.path.expanduser(m.group(1).strip('\'"')))
+        if not conf.is_absolute() and wd:
+            conf = Path(wd.group(1).strip()) / conf
+        if conf.resolve() != cfg['config_path']:
+            found.append((f.stem, str(conf)))
+    return found
+
+
+def unit(cfg):
+    """Write a systemd unit that runs "watch" on this config, so the study comes back by itself after a
+    reboot. Writing into /etc needs sudo, so the file is written next to run_dir and the commands are shown."""
+    otree_bin = Path(shutil.which(cfg['otree']) or cfg['otree'])
+    env_file = Path(os.path.expanduser(cfg['env_file'])) if cfg.get('env_file') else otree_bin.parent.parent.parent / 'db.env'
+    paths = [str(env_file), sys.executable, str(HERE / 'fanout.py'), str(cfg['config_path'])]
+    if any("'" in p or '\n' in p for p in paths):
+        sys.exit('A path contains a quote; write the unit by hand (see README)')
+    run = f"exec {sys.executable} {HERE / 'fanout.py'} watch {cfg['config_path']}"
+    if env_file.exists():
+        start = f"/bin/bash -c 'set -a; . {env_file}; set +a; {run}'"
+    else:
+        start = f"/bin/bash -c '{run}'"
+        print(f'No {env_file}: the unit sets no environment variables (set env_file = "..." in the config if needed)')
+    text = '\n'.join([
+        '[Unit]', 'Description=otree-fanout watcher (revives the oTree servers and the front desk)',
+        f'# written by "fanout.py unit" for {cfg["config_path"]}',
+        'After=network-online.target postgresql.service', 'Wants=postgresql.service', '',
+        '[Service]', f'User={os.environ.get("USER") or os.getlogin()}', f'WorkingDirectory={HERE}',
+        f'ExecStart={start}', 'LimitNOFILE=65536', 'Restart=always', 'RestartSec=5',
+        '# stopping the watcher must not stop the oTree servers it started', 'KillMode=process', '',
+        '[Install]', 'WantedBy=multi-user.target', ''])
+    out = cfg['run_dir'].with_name(cfg['run_dir'].name + f'_{UNIT_NAME}.service')
+    out.write_text(text, encoding='utf-8')
+    print(f'Unit file for {cfg["config_path"].name}: {out}\nTo use it (replaces any unit of the same name):\n'
+          f'  sudo cp {out} {UNIT_DIR / (UNIT_NAME + ".service")}\n'
+          f'  sudo systemctl daemon-reload && sudo systemctl enable {UNIT_NAME} && sudo systemctl restart {UNIT_NAME}\n'
+          f'Check: systemctl show -p ExecStart {UNIT_NAME}')
+    other = [u for u in units_watching_other(cfg) if u[0] != UNIT_NAME]
+    if other:
+        print('Also running "watch" on another config: ' + ', '.join(f'{u} ({c})' for u, c in other))
+
+
 def backup(cfg):
     """Copy every server's database into <run_dir>/backup/<time>/, straight from the database and not
     through oTree, so that no participant waits for it (pg_dump for PostgreSQL, SQLite's own backup call).
@@ -486,18 +605,7 @@ def backup(cfg):
     t0 = time.time()
     for i in st['instances']:
         if i.get('db_url'):
-            from sqlalchemy.engine.url import make_url  # this path exists in old and new SQLAlchemy
-            u = make_url(i['db_url'])
-            env = dict(os.environ)  # the password goes through the environment, not the command line
-            for name, v in (('PGHOST', u.query.get('host') or u.host), ('PGPORT', u.query.get('port') or u.port),
-                            ('PGUSER', u.username), ('PGPASSWORD', u.password), ('PGDATABASE', u.database)):
-                if v:
-                    env[name] = str(v)
-            got = subprocess.run([os.path.expanduser(cfg.get('pg_dump', 'pg_dump')), '-Fc', '-f',
-                                  str(tmp / f"inst{i['k']}.pgc")], env=env, capture_output=True, text=True,
-                                 timeout=600)
-            if got.returncode != 0:
-                raise RuntimeError(f"pg_dump failed for oTree {i['k']}: {got.stderr.strip()[-300:]}")
+            pg_dump_to(cfg, i['db_url'], tmp / f"inst{i['k']}.pgc")
         else:
             src = sqlite3.connect(f"file:{i['dir']}/db.sqlite3?mode=ro", uri=True, timeout=30)
             dst = sqlite3.connect(tmp / f"inst{i['k']}.sqlite3")
@@ -879,8 +987,15 @@ def export(cfg):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] not in ('up', 'down', 'status', 'export', 'revive', 'watch', 'backup', 'desk'):
+    args = sys.argv[1:]
+    fresh = args[1:] and args[-1] == '--fresh' and args[0] == 'up'
+    if fresh:
+        args = args[:-1]
+    if len(args) != 2 or args[0] not in ('up', 'down', 'status', 'export', 'revive', 'watch', 'backup', 'desk', 'unit'):
         sys.exit(__doc__)
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))  # so that "finally" blocks run when stopped
-    {'up': up, 'down': down, 'status': status, 'export': export, 'revive': revive,
-     'watch': watch, 'backup': backup_once, 'desk': restart_desk}[sys.argv[1]](load(sys.argv[2]))
+    if fresh:
+        up(load(args[1]), fresh=True)
+    else:
+        {'up': up, 'down': down, 'status': status, 'export': export, 'revive': revive, 'watch': watch,
+         'backup': backup_once, 'desk': restart_desk, 'unit': unit}[args[0]](load(args[1]))

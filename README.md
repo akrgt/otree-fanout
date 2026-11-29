@@ -68,8 +68,10 @@ labels, tabs of one browser count as the same participant. The oTree admin pages
 ## Run a real study on a server
 
 > **Warning: `up` erases the databases it is pointed at.** It runs `otree resetdb` on every database
-> in the config each time. Never run `up` again until you have exported and copied the data of the
-> previous run. The config cannot be changed in the middle of a study.
+> in the config each time. If a database already has a participant who opened a page, `up` stops and
+> says so (use `revive` to go on with the same data). `up my_study.toml --fresh` starts over anyway,
+> after copying those databases to `<run_dir>/backup/before_up_<time>/`. Still, export and copy the
+> data of the previous run before starting a new one. The config cannot be changed in the middle of a study.
 
 1. **Get a server.** A fresh Ubuntu 22.04 or 24.04 machine with a fixed public IP address, with
    ports 80 and 443 open in the provider's firewall. Plan one CPU core per oTree server, plus a few spare.
@@ -279,7 +281,8 @@ their oTree server. The participant sees one address from start to finish.
   For a study in which people come back later than that, hand out links with an ID or personal
   links, and tell participants to return through the same link.
 - **Old run folders are kept.** Each `up` renames the previous `run_dir` to `<run_dir>_old_<time>`
-  (logs, exports and the password file of that run). The PostgreSQL databases are not kept: they are erased.
+  (logs, exports and the password file of that run). The PostgreSQL databases are not kept: they are
+  erased (with `--fresh`, after a copy; without it, `up` refuses a database that has participants).
 - **Keep `state.json` private.** It holds the admin password and oTree's REST key.
 - **The admin password changes with every `up`.** To keep one password, set `admin_password = "${FANOUT_ADMIN_PASSWORD}"` in the config and define that environment variable before `up` (at least 8 characters; do not write the password itself into a file you share).
 - If `settings.py` sets `DATABASE_URL` itself, the copy overrides it with the configured value, and
@@ -385,7 +388,14 @@ value twice). Which version fixed this was not looked up.
 ### Coming back by itself after a reboot
 
 The only command to run at boot is `watch` (never `up`: it resets the database). `watch` starts
-whatever does not answer on the same database. A systemd unit:
+whatever does not answer on the same database.
+
+`python fanout.py unit my_study.toml` writes a unit that watches that config, to
+`<run_dir>_fanout-watch.service`, and prints the three commands that put it in /etc (they need sudo,
+so you run them). When you move from a test config to the real one, run it again instead of editing
+the config name inside the unit by hand. `up` says so when a unit watches another config. `db.env` is
+read if it sits next to the `otree` virtualenv (`~/fanout/db.env`); otherwise set `env_file = "..."`
+in the config. The result has the same form as this unit:
 
 ```ini
 [Unit]
