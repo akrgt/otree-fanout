@@ -12,6 +12,7 @@ session, and a small front desk sends each participant to one of them.
   python fanout.py backup fanout.toml   # copy every server's database once, straight from the database
   python fanout.py desk   fanout.toml   # restart the front desk only (takes [dashboard] and [messages] again)
   python fanout.py unit   fanout.toml   # write a systemd unit that runs "watch" on this config (for reboots)
+  python fanout.py reset  fanout.toml   # empty every database and start again with the same links and password
 
 "up" refuses when a database already has participants ("revive" goes on with them);
 "up fanout.toml --fresh" starts over anyway, after copying those databases.
@@ -265,8 +266,11 @@ def started_in_db(db_url):
         eng.dispose()
 
 
-def up(cfg, fresh=False):
+def up(cfg, fresh=False, keep=None, reset_id=None):
+    """keep: the state of the run being replaced ("reset"): its admin password and REST key are used again,
+    so the browser stays logged in and scripts keep working. Returns the folder the old run was moved to."""
     run = cfg['run_dir']
+    old = None
     if state_path(cfg).exists() and any(group_members(i['pgid']) for i in read_state(cfg)['instances']):
         sys.exit('Already running. Run "down" first.')
     # "up" empties each database (resetdb). A folder can be moved aside, a database cannot, so refuse when
@@ -301,6 +305,8 @@ def up(cfg, fresh=False):
               f'python fanout.py unit {cfg["config_path"]}')
     # A new admin password for every run, unless the config fixes one (admin_password = "${FANOUT_ADMIN_PASSWORD}")
     key, pw = secrets.token_urlsafe(24), cfg.get('admin_password') or secrets.token_urlsafe(12)
+    if keep:
+        key, pw = keep['rest_key'], keep['admin_password']
     instances = []
     for k, spec in enumerate(cfg['instance'], start=1):
         d = run / f'inst{k}'
@@ -375,7 +381,10 @@ def up(cfg, fresh=False):
                  route='label' if cfg.get('labels') else 'order', messages=cfg['messages'],
                  dashboard=cfg.get('dashboard', {}),
                  desk_url=f"http://{cfg['host']}:{cfg['desk_port']}", public_url=cfg.get('public_url', ''),
+                 config_path=str(cfg['config_path']),   # the overview's "empty the databases" runs "reset" on it
                  starting=True)  # a watcher that is already running (systemd) keeps its hands off until "up" is done
+    if reset_id:
+        state['reset_id'] = reset_id
     if cfg.get('public_url'):
         (run / 'Caddyfile').write_text(caddyfile(cfg, instances), encoding='utf-8')
     state_path(cfg).write_text(json.dumps(state, indent=1))
@@ -420,6 +429,63 @@ def up(cfg, fresh=False):
     if cfg.get('public_url'):
         print(f"Caddy config: {run / 'Caddyfile'}")
     print(f"Admin password and REST key: {state_path(cfg)} (user admin / admin_password)")
+    return old
+
+
+def stop_servers(st):
+    """Stop the oTree servers and the front desk of a run (not the watcher). Returns the number of processes."""
+    # by process group AND command line: after a reboot the numbers in state.json may belong to other programs
+    groups = [(i['pgid'], 'otree') for i in st['instances']] + ([(st['desk_pgid'], 'desk.py')] if st.get('desk_pgid') else [])
+    stopped = set()
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        pids = [pid for g, word in groups for pid in group_members(g, word)]
+        if not pids:
+            break
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+                stopped.add(pid)
+            except ProcessLookupError:
+                pass
+        time.sleep(2)
+    return len(stopped)
+
+
+def reset(cfg, reset_id=None):
+    """Empty every database and start again: new sessions in the same rooms, so the same links work again from
+    the start. The same as "down" and "up --fresh" (the old run folder is moved aside, and each database that has
+    participants is copied first), except that the watcher keeps running, the admin password and the REST key stay
+    the same, and the labels handed out on the links page stay handed out. The overview's button runs this."""
+    old_state = read_state(cfg)
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} reset: stopping the oTree servers and the front desk", flush=True)
+    update_state(state_path(cfg), lambda s: s.update(starting=True))   # the watcher keeps its hands off
+    try:
+        print('Stopped:', stop_servers(old_state), 'processes', flush=True)
+        old = up(cfg, fresh=True, keep=old_state, reset_id=reset_id)
+    except BaseException:
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} reset FAILED; nothing more was done. "
+              f'Look at the lines above, then run "up --fresh" or "revive".', flush=True)
+        raise
+    if old and (old / 'desk.sqlite3').exists():   # labels handed out before stay handed out
+        db = sqlite3.connect(cfg['run_dir'] / 'desk.sqlite3', timeout=30)
+        db.execute('create table if not exists issued (label text primary key, k integer, t real, batch text)')
+        db.execute('attach database ? as old', (str(old / 'desk.sqlite3'),))
+        n = 0
+        for sql in ('insert or ignore into issued select * from old.issued',   # absent if the old run had no links page
+                    # labels people used are in someone's hands too: the links page does not hand them out again
+                    "insert or ignore into issued select label, k, t, 'used before reset' from old.assign",
+                    "insert or ignore into issued select label, k, t, 'used before reset' from old.assign_old"):
+            try:
+                n += db.execute(sql).rowcount
+            except sqlite3.OperationalError:
+                pass
+        db.commit()
+        db.close()
+        print(f'Labels handed out before, kept: {n}')
+    for name in ('links', 'links.log', 'sessions.log'):
+        if old and (old / name).exists():
+            (shutil.copytree if (old / name).is_dir() else shutil.copy2)(old / name, cfg['run_dir'] / name)
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} reset done; the old run is in {old}", flush=True)
 
 
 def port_open(url, timeout=1.0):
@@ -528,6 +594,7 @@ def restart_desk(cfg):
     if st.get('stopped'):
         sys.exit('This run was stopped by "down"; use "revive" (same data) or "up" (new, empty databases).')
     st = update_state(state_path(cfg), lambda s: s.update(dashboard=cfg.get('dashboard', {}), messages=cfg['messages'],
+                                                          config_path=str(cfg['config_path']),
                                                           starting=True))  # the watcher keeps off
     try:
         ok = revive_desk(cfg, st)
@@ -836,21 +903,7 @@ def down(cfg):
             # the watcher may have written its own copy of the state while it was being stopped
             st = dict(read_state(cfg), stopped=True)
             state_path(cfg).write_text(json.dumps(st, indent=1))
-    # by process group AND command line: after a reboot the numbers in state.json may belong to other programs
-    groups = [(i['pgid'], 'otree') for i in st['instances']] + ([(st['desk_pgid'], 'desk.py')] if st.get('desk_pgid') else [])
-    stopped = set()
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        pids = [pid for g, word in groups for pid in group_members(g, word)]
-        if not pids:
-            break
-        for pid in pids:
-            try:
-                os.kill(pid, sig)
-                stopped.add(pid)
-            except ProcessLookupError:
-                pass
-        time.sleep(2)
-    print('Stopped:', len(stopped), 'processes')
+    print('Stopped:', stop_servers(st), 'processes')
 
 
 PARTICIPANT_SQL = ('select label, code, visited, _index_in_pages, _max_page_index, _current_app_name, '
@@ -1076,11 +1129,16 @@ if __name__ == '__main__':
     fresh = args[1:] and args[-1] == '--fresh' and args[0] == 'up'
     if fresh:
         args = args[:-1]
-    if len(args) != 2 or args[0] not in ('up', 'down', 'status', 'export', 'revive', 'watch', 'backup', 'desk', 'unit'):
+    if args[:1] == ['reset'] and len(args) == 3:   # reset fanout.toml <id>: from the overview's button
+        signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+        reset(load(args[1]), args[2])
+        sys.exit(0)
+    if len(args) != 2 or args[0] not in ('up', 'down', 'status', 'export', 'revive', 'watch', 'backup', 'desk', 'unit',
+                                         'reset'):
         sys.exit(__doc__)
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))  # so that "finally" blocks run when stopped
     if fresh:
         up(load(args[1]), fresh=True)
     else:
         {'up': up, 'down': down, 'status': status, 'export': export, 'revive': revive, 'watch': watch,
-         'backup': backup_once, 'desk': restart_desk, 'unit': unit}[args[0]](load(args[1]))
+         'backup': backup_once, 'desk': restart_desk, 'unit': unit, 'reset': reset}[args[0]](load(args[1]))

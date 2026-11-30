@@ -8,6 +8,7 @@
   /desk/export.zip            the data of every server in one zip (always asks for the admin password)
   /desk/sessions              create new sessions (seats per server) in the same rooms (always asks for the password)
   /desk/links                 hand out labelled links, so many per condition, as a CSV; no label twice (password)
+  /desk/reset                 empty every database and start again with the same links ("fanout.py reset"; password)
 
 Without "labels" in the config, participants are dealt out one by one in the order of state.json.
 List the conditions as A, B, ..., A, B, ... and they rotate over conditions, and over the servers of
@@ -110,7 +111,7 @@ def status():
         s['admin'] = (f'/desk/open/{k}' if PUBLIC else
                       INST[k]['url'] + '/SessionMonitor/' + INST[k].get('session_code', ''))
         rows.append(s)
-    data = dict(t=time.time(), instances=rows)
+    data = dict(t=time.time(), instances=rows, reset=STATE.get('reset_id', ''))
     with LOCK:
         CACHE.update(t=time.time(), data=data)
     return data
@@ -157,7 +158,23 @@ WORDS = dict(
             l_bad='No. {k}: the number of links must be a whole number from 0 to 100000.',
             l_short='No. {k}: only {m} unused labels are left; nothing was made.', l_past='Lists made so far',
             l_nolabel='This run has no labels ("labels" in the config), so there are no per-person links. '
-                      'Everyone uses the entrance: {u}'),
+                      'Everyone uses the entrance: {u}',
+            reset='Empty the databases',
+            r_intro='Stops every oTree server, empties its database, and starts it again with a new session of the same '
+                    'config, the same number of seats and the same room. The links handed out work again from the start. '
+                    'Nothing is deleted: the old run folder is moved aside, and every database that has participants is '
+                    'copied first. The password stays the same. The watcher keeps running. It takes about {s} seconds; '
+                    'participants who open a link meanwhile see the "restarting" page.',
+            r_word='empty', r_type='To go ahead, type {w} in the box.', r_go='Empty the databases and start again',
+            r_force='Go ahead even if people are on a page now (they lose their place).',
+            r_now='People on a page now (active or on a wait page)', r_bad='The word in the box was not {w}; nothing was done.',
+            r_busy='{a} people are on a page now; nothing was done. Tick the box to go ahead anyway.',
+            r_cfg='The config could not be read, so nothing was stopped: {m}',
+            r_nocfg='This run does not know its config file. Run "fanout.py desk <config>" once, then come back.',
+            r_running='A reset is already running.',
+            r_wait='Emptying the databases and starting again. This page moves to the overview by itself when it is done.',
+            r_slow='This is taking longer than expected. The log is {f} on the server.',
+            r_last='Last reset: {t}'),
     ja=dict(title='実験の状況', at='{t} 時点（10秒ごとに更新）', started='開始した人', seats='席 {n}',
             playing='進行中', waiting='待機ページ', stale='90秒操作なし', finished='最後のページまで進んだ人',
             servers='動いている oTree', load='負荷 {x}', watch='見張り', on='動作中', off='止まっています',
@@ -194,7 +211,21 @@ WORDS = dict(
             l_bad='{k}番：本数は0から100000までの整数で入れてください．',
             l_short='{k}番：使っていないラベルが {m} 本しか残っていません．作っていません．', l_past='これまでに作った一覧',
             l_nolabel='この実験はラベルを使っていない（設定に labels がない）ので，1人ずつのリンクはありません．'
-                      '全員が入口 {u} を使います．'))
+                      '全員が入口 {u} を使います．',
+            reset='データベースを空にする',
+            r_intro='すべての oTree を止めてデータベースを空にし，同じ条件・同じ席の数・同じ部屋の新しいセッションで立ち上げ直します．'
+                    '配ったリンクは，また最初から使えます．何も消しません：前の run フォルダは脇に移し，参加者のいるデータベースは先に写しをとります．'
+                    'パスワードは変わりません．見張りは動いたままです．{s}秒ほどかかり，その間にリンクを開いた人には「立ち上げ直し中」のページが出ます．',
+            r_word='空にする', r_type='進めるときは，欄に「{w}」と入れてください．', r_go='データベースを空にして立ち上げ直す',
+            r_force='いまページにいる人がいても進める（その人は続きができなくなります）．',
+            r_now='いまページにいる人（進行中・待機ページ）', r_bad='欄の言葉が「{w}」ではありませんでした．何もしていません．',
+            r_busy='いまページにいる人が {a} 人います．何もしていません．それでも進めるときは，下の欄に印を付けてください．',
+            r_cfg='設定ファイルを読めなかったので，何も止めていません：{m}',
+            r_nocfg='この run は設定ファイルの場所を知りません．一度「fanout.py desk <設定>」を実行してから，もう一度開いてください．',
+            r_running='ほかの画面からすでに空にしています．',
+            r_wait='データベースを空にして立ち上げ直しています．終わると，このページは自動で全体の画面に移ります．',
+            r_slow='思ったより時間がかかっています．記録はサーバーの {f} にあります．',
+            r_last='前に空にした時刻：{t}'))
 DASH = STATE.get('dashboard', {})
 W = {**WORDS.get(DASH.get('language', 'en'), WORDS['en']), **({'title': DASH['title']} if DASH.get('title') else {})}
 CSS = ('body{font:15px/1.5 -apple-system,"Hiragino Sans",sans-serif;margin:16px;color:#222;background:#fff}'
@@ -253,7 +284,8 @@ def page(data):
            f'<small>{e(W["at"].format(t=clock(data["t"])))}</small>　'
            f'<a class="btn" href="/desk/export.zip" target="_top">{e(W["export"])}</a>'
            f'<a class="btn" href="/desk/sessions" target="_top">{e(W["sessions"])}</a>'
-           f'<a class="btn" href="/desk/links" target="_top">{e(W["links"])}</a><div class="k">',
+           f'<a class="btn" href="/desk/links" target="_top">{e(W["links"])}</a>'
+           f'<a class="btn" href="/desk/reset" target="_top">{e(W["reset"])}</a><div class="k">',
            tile(W['started'], tot('started'), W['seats'].format(n=tot('slots'))),
            tile(W['playing'], tot('playing')), tile(W['waiting'], tot('waiting')), tile(W['stale'], tot('stale')),
            tile(W['finished'], tot('finished'))]
@@ -576,6 +608,88 @@ def make_links(form):
     return name, text
 
 
+LAST_R = dict(lines=[])   # why the last reset was not started (shown once)
+RESETTING = threading.Lock()
+
+
+def reset_log():
+    run = STATE_PATH.parent
+    return run.with_name(run.name + '_reset.log')   # outside the run folder, which the reset moves aside
+
+
+def page_reset():
+    e = html.escape
+    out = [f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+           f'<title>{e(W["reset"])}</title><style>{CSS}</style>'
+           f'<h1>{e(W["reset"])}</h1><a class="btn" href="/desk" target="_top">{e(W["back"])}</a>']
+    if not STATE.get('config_path'):
+        return ''.join(out) + f'<p class="w">{e(W["r_nocfg"])}</p>'
+    lines, LAST_R['lines'] = LAST_R['lines'], []
+    if lines:
+        out.append('<div class="d">' + ''.join(f'<div class="w">{e(t)}</div>' for t in lines) + '</div>')
+    data = status()
+    now = sum(s.get('playing', 0) + s.get('waiting', 0) for s in data['instances'])
+    out.append(f'<p>{e(W["r_intro"].format(s=10 + 5 * len(ORDER)))}</p>'
+               f'<div class="d"><table><tr><th>{e(W["no"].format(k=""))}<th>{e(W["s_cond"])}<th>{e(W["s_now"])}'
+               f'<th class="n">{e(W["s_seats"])}<th class="n">{e(W["started"])}<th class="n">{e(W["r_now"])}</tr>')
+    for s in data['instances']:
+        k = s['k']
+        here = s.get('playing', 0) + s.get('waiting', 0)
+        out.append(f'<tr><td>{k}<td>{e(INST[k]["session_config"])}<td>{e(INST[k].get("session_code", ""))}'
+                   f'<td class="n">{s.get("slots", "-")}<td class="n">{s.get("started", "-")}'
+                   f'<td class="n{" w" if here else ""}">{here}</tr>')
+    out.append('</table></div>')
+    if STATE.get('reset_id'):
+        out.append(f'<p><small>{e(W["r_last"].format(t=STATE["reset_id"][:15].replace("_", " ")))}</small></p>')
+    out.append(f'<form method="post" action="/desk/reset"><input type="hidden" name="t" value="{token()}">'
+               f'<p>{e(W["r_type"].format(w=W["r_word"]))} <input name="word" autocomplete="off" size="12"></p>'
+               + (f'<p><label><input type="checkbox" name="force" value="1"> {e(W["r_force"])}</label></p>' if now else '')
+               + f'<p><button type="submit" style="padding:6px 16px;font-weight:600">{e(W["r_go"])}</button></p></form>')
+    return ''.join(out)
+
+
+def start_reset(form):
+    """Check, then start "fanout.py reset" in its own process (it stops this desk too). Returns (reset id, errors)."""
+    import subprocess
+    if (form.get('word') or [''])[0].strip() != W['r_word']:
+        return None, [W['r_bad'].format(w=W['r_word'])]
+    cfg_path = STATE.get('config_path')
+    if not cfg_path:
+        return None, [W['r_nocfg']]
+    CACHE['t'] = 0
+    now = sum(s.get('playing', 0) + s.get('waiting', 0) for s in status()['instances'])
+    if now and not form.get('force'):
+        return None, [W['r_busy'].format(a=now)]
+    import fanout
+    try:   # what "reset" reads first: stop nothing if the config or its environment variables are not right
+        fanout.load(cfg_path)
+    except SystemExit as err:
+        return None, [W['r_cfg'].format(m=str(err.code)[:300])]
+    except Exception as err:
+        return None, [W['r_cfg'].format(m=type(err).__name__)]
+    if not RESETTING.acquire(blocking=False):
+        return None, [W['r_running']]
+    rid = time.strftime('%Y%m%d_%H%M%S_') + secrets.token_hex(3)
+    log = open(reset_log(), 'a')
+    log.write(f"\n==== {time.strftime('%Y-%m-%d %H:%M:%S')} reset {rid} from the overview\n")
+    log.flush()
+    subprocess.Popen([sys.executable, str(Path(fanout.__file__).resolve()), 'reset', cfg_path, rid],
+                     stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    return rid, []
+
+
+def page_wait(rid):
+    e = html.escape
+    return (f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>{e(W["reset"])}</title><style>{CSS}</style><h1>{e(W["reset"])}</h1>'
+            f'<p id="m">{e(W["r_wait"])}</p><p id="s" class="w" style="display:none">{e(W["r_slow"].format(f=reset_log()))}</p>'
+            '<script>const id=' + json.dumps(rid) + ', t0=Date.now();'
+            'async function poll(){try{const r=await fetch("/status.json",{cache:"no-store"});'
+            'if(r.ok){const d=await r.json();if(d.reset===id){location.href="/desk";return}}}catch(e){}'
+            'if(Date.now()-t0>240000)document.getElementById("s").style.display="";setTimeout(poll,2000)}'
+            'setTimeout(poll,3000)</script>')
+
+
 class H(BaseHTTPRequestHandler):
     def send(self, code, body, ctype='text/html; charset=utf-8', location=None, cookies=(), auth=False, filename=None):
         if isinstance(body, str):
@@ -636,7 +750,7 @@ class H(BaseHTTPRequestHandler):
             if BY_LABEL:
                 return self.say(403, 'reopen')
             return self.send(302, '', location='/join')
-        if (PUBLIC or u.path in ('/desk/export.zip', '/desk/sessions') or u.path.startswith('/desk/links')) \
+        if (PUBLIC or u.path in ('/desk/export.zip', '/desk/sessions', '/desk/reset') or u.path.startswith('/desk/links')) \
                 and not self.authed():
             # everything below is for the experimenter; ask for the password when public, and for the data always
             return self.send(401, 'password required', auth=True)
@@ -666,6 +780,8 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, page_sessions())
         if u.path == '/desk/links':
             return self.send(200, page_links())
+        if u.path == '/desk/reset':
+            return self.send(200, page_reset())
         m = re.fullmatch(r'/desk/links/(links_\d{8}_\d{6}(?:_\d+)?\.csv)', u.path)
         if m and (LINKS_DIR / m.group(1)).is_file():
             return self.send(200, (LINKS_DIR / m.group(1)).read_bytes(), 'text/csv; charset=utf-8', filename=m.group(1))
@@ -682,7 +798,7 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         """Only the forms of the sessions and links pages (password, the form's own token, and a request from this site)."""
         u = urllib.parse.urlparse(self.path)
-        if u.path not in ('/desk/sessions', '/desk/links'):
+        if u.path not in ('/desk/sessions', '/desk/links', '/desk/reset'):
             return self.send(404, 'not found')
         if not self.authed():
             return self.send(401, 'password required', auth=True)
@@ -695,6 +811,12 @@ class H(BaseHTTPRequestHandler):
         form = urllib.parse.parse_qs(self.rfile.read(size).decode('utf-8', 'replace'))
         if not hmac.compare_digest((form.get('t') or [''])[0], token()):
             return self.send(403, 'forbidden')
+        if u.path == '/desk/reset':
+            rid, errors = start_reset(form)
+            if rid is None:
+                LAST_R['lines'] = errors
+                return self.send(303, '', location='/desk/reset')
+            return self.send(200, page_wait(rid))
         if u.path == '/desk/links':
             if not BY_LABEL:
                 return self.send(303, '', location='/desk/links')

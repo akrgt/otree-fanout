@@ -385,6 +385,24 @@ the condition.
 - fanout does not know about links made and handed out outside it. Put their labels in the table
   `issued` of `desk.sqlite3` and the page skips them.
 
+### Empty the databases
+
+"Empty the databases" on the overview (`/desk/reset`, always behind the admin password) does what
+`fanout.py reset <config>` does: it stops every oTree server, empties its database and starts it
+again with a new session of the same config, seats and room, so the links handed out work again
+from the start.
+
+- As with `down` and `up --fresh`, the old run folder is moved aside and every database that has
+  participants is copied first (`<run_dir>/backup/before_up_<time>/`). Nothing is deleted.
+- Unlike them, the watcher keeps running, the admin password and the REST key stay the same, and
+  the labels handed out on the links page, and those used before, stay handed out.
+- A word has to be typed in the box first ("empty" on the English page). If people are on a page
+  (active or on a wait page), nothing happens unless the box below is ticked.
+- If the config cannot be read (an environment variable missing, for example), nothing is stopped.
+- The page that follows moves to the overview by itself when the reset is done; the log is
+  `<run_dir>_reset.log`, outside the run folder.
+- The page works on runs whose config path is known (set by `up` or `desk`).
+
 ## Keeping servers alive
 
 `watch` checks every oTree server and the front desk every three seconds. When one does not answer,
