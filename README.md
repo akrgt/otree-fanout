@@ -376,8 +376,9 @@ admin password) takes a number of links for each condition and downloads a CSV w
 person: `<public address>/room/<that condition's room>?participant_label=<label>`. The label decides
 the condition.
 
-- Labels are taken in the order of the label list, skipping any that were handed out before or used
-  (in the current or an earlier session), so no label is handed out twice.
+- Labels are taken in the order of the label list, skipping any that were handed out or used in the
+  current sessions, so no label is handed out twice. After "Create new sessions" or "Empty the
+  databases", the same links are used again and the page starts again from the first label.
 - If a condition has too few unused labels left, no links are made at all and the page says how many
   are left.
 - Each list is kept as `<run_dir>/links/links_<time>.csv` and can be downloaded again from the page;

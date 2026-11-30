@@ -862,6 +862,14 @@ def watch(cfg, every=3, max_revives=5, window=600, retry_every=60):
                         now_in = room_session(i)
                     except Exception:
                         continue
+                    if now_in != i.get('session_code'):
+                        # the front desk may be creating a session right now (it moves the room first and records
+                        # the session a moment later): read the record again before calling it someone else's
+                        time.sleep(2)
+                        try:
+                            i = next(j for j in read_state(cfg)['instances'] if j['k'] == i['k'])
+                        except (OSError, ValueError, StopIteration):
+                            continue
                     if now_in != rooms.get(i['k'], i.get('session_code')) and now_in != i.get('session_code'):
                         say(f"oTree {i['k']} ({i['session_config']}): the room now leads to session {now_in}, not to "
                             f"{i.get('session_code')} (created again or deleted on the admin pages?)")

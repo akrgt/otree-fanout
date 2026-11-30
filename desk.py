@@ -57,6 +57,8 @@ DB.execute('create table if not exists assign (label text primary key, k integer
 DB.execute('create table if not exists assign_old (label text, k integer, seq integer, t real, session text)')
 # links handed out on the links page (a label is never handed out twice)
 DB.execute('create table if not exists issued (label text primary key, k integer, t real, batch text)')
+# links handed out for an earlier session (moved here when a new session is created; the links page starts again)
+DB.execute('create table if not exists issued_old (label text, k integer, t real, batch text, session text)')
 DB.commit()
 LINKS_DIR = STATE_PATH.parent / 'links'
 CREATING = threading.Lock()   # one round of new sessions at a time
@@ -152,7 +154,9 @@ WORDS = dict(
             links='Participant links',
             l_intro='Enter how many links each condition needs. Each link carries its own label, and the label decides the '
                     'condition (the room in the link is that condition\'s room). Labels that were already handed out or used '
-                    'are skipped, so no label is handed out twice. The list downloads as a CSV and is also kept below.',
+                    'in the current sessions are skipped, so no label is handed out twice. After new sessions are created or the '
+                    'databases are emptied, the same links are used again, and this page starts again from the first label. '
+                    'The list downloads as a CSV and is also kept below.',
             l_head='condition_no,condition,room,label,link', l_room='Room', l_total='Labels', l_used='Used', l_issued='Handed out', l_next='Next label', l_count='New links',
             l_go='Make the links (CSV)', l_none='Enter a number for at least one condition.',
             l_bad='No. {k}: the number of links must be a whole number from 0 to 100000.',
@@ -204,7 +208,8 @@ WORDS = dict(
             s_mult='oTree はグループを作るので，席の数はふつう1グループの人数の倍数にします．',
             links='参加者用リンク',
             l_intro='条件ごとに要るリンクの本数を入れてください．リンクには1本ずつ別のラベルが付き，どの条件に入るかはラベルで決まります'
-                    '（リンクの部屋はその条件の部屋です）．前に出したラベルと使われたラベルは飛ばすので，同じラベルを二度出すことはありません．'
+                    '（リンクの部屋はその条件の部屋です）．いまのセッションで出したラベルと使われたラベルは飛ばすので，同じラベルを二度出すことはありません．'
+                    'セッションを作り直したときと，データベースを空にしたときは，同じリンクをまた使うので，最初のラベルから出し直します．'
                     '一覧は CSV でダウンロードされ，下にも残ります．',
             l_head='条件の番号,条件,部屋,ラベル,リンク', l_room='部屋', l_total='ラベル', l_used='使われた', l_issued='出した', l_next='次のラベル', l_count='出す本数',
             l_go='リンクを作る（CSV）', l_none='どれかの条件に本数を入れてください．',
@@ -502,6 +507,9 @@ def create_sessions(form):
             with LOCK:   # seats are counted again from zero for the new session
                 DB.execute('insert into assign_old select label, k, seq, t, ? from assign where k = ?', (old, k))
                 DB.execute('delete from assign where k = ?', (k,))
+                # the same links are used again in the new session, so the links page starts again from the first label
+                DB.execute('insert into issued_old select label, k, t, batch, ? from issued where k = ?', (old, k))
+                DB.execute('delete from issued where k = ?', (k,))
                 DB.commit()
             line = W['s_done'].format(k=k, c=code, n=n)
             lines.append((True, line))
@@ -523,9 +531,9 @@ def label_list(k):
 
 
 def taken():
-    """Labels that must not be handed out again: handed out before, or used in this or an earlier session."""
-    return {r[0] for r in DB.execute('select label from issued union select label from assign '
-                                     'union select label from assign_old')}
+    """Labels that must not be handed out again: handed out or used in the current sessions. After new sessions
+    (or a reset) the same links are used again, so the links page starts again from the first label."""
+    return {r[0] for r in DB.execute('select label from issued union select label from assign')}
 
 
 def page_links():
@@ -542,8 +550,7 @@ def page_links():
     with LOCK:
         gone = taken()
         issued = dict(DB.execute('select k, count(*) from issued group by k').fetchall())
-        used = dict(DB.execute('select k, count(distinct label) from (select label, k from assign '
-                               'union select label, k from assign_old) group by k').fetchall())
+        used = dict(DB.execute('select k, count(*) from assign group by k').fetchall())
     out.append(f'<p>{e(W["l_intro"])}</p><form method="post" action="/desk/links">'
                f'<input type="hidden" name="t" value="{token()}"><div class="d"><table>'
                f'<tr><th>{e(W["no"].format(k=""))}<th>{e(W["s_cond"])}<th>{e(W["l_room"])}<th class="n">{e(W["l_total"])}'
