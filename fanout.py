@@ -308,6 +308,11 @@ def up(cfg, fresh=False):
                     'else:\n'
                     "    _fanout_os.environ.pop('DATABASE_URL', None)\n"
                     f"ROOMS = [{room_def}]\n"
+                    # Only this server's config can be chosen on its admin pages, so that a session created
+                    # there again cannot be another condition by mistake ("all_session_configs = true" keeps all)
+                    + ('' if cfg.get('all_session_configs') else
+                       f"SESSION_CONFIGS = [_c for _c in SESSION_CONFIGS if _c['name'] == {spec['session_config']!r}]\n")
+                    +
                     # A hard-coded DEBUG = True would show oTree's debug panel to participants
                     "DEBUG = _fanout_os.environ.get('OTREE_PRODUCTION') in [None, '', '0']\n")
         env['FANOUT_DATABASE_URL'] = env.get('DATABASE_URL', '')
@@ -826,11 +831,34 @@ class Reader:
             self.eng.dispose()
 
 
-def read_participants(inst, reader=None):
-    """Read one oTree server's participant table directly and read-only."""
+def of_session(inst):
+    """SQL condition: only the participants of the session that fanout started (or recorded) on this server.
+    A session created again on oTree's admin pages leaves the old one in the database; its people are not counted."""
+    code = inst.get('session_code') or ''
+    if not re.fullmatch(r'[a-z0-9]{1,40}', code):
+        return ''
+    return f" where session_id in (select id from otree_session where code = '{code}')"
+
+
+def room_session(inst, reader=None):
+    """Code of the session that this server's room now leads to (None if the room has none).
+    oTree keeps this in otree_roomtosession; creating a session in the room on the admin pages changes it."""
     r = reader or Reader(inst)
     try:
-        rows = r.rows(PARTICIPANT_SQL)
+        got = r.rows("select s.code from otree_roomtosession t join otree_session s on t.session_id = s.id "
+                     f"where t.room_name = '{inst.get('room', '')}'" if re.fullmatch(r'[\w-]{1,100}', inst.get('room', ''))
+                     else "select s.code from otree_roomtosession t join otree_session s on t.session_id = s.id")
+    finally:
+        if not reader:
+            r.close()
+    return got[0][0] if got else None
+
+
+def read_participants(inst, reader=None):
+    """Read one oTree server's participant table directly and read-only (the recorded session only)."""
+    r = reader or Reader(inst)
+    try:
+        rows = r.rows(PARTICIPANT_SQL + of_session(inst))
     finally:
         if not reader:
             r.close()
@@ -955,8 +983,10 @@ def status(cfg):
 
 def collect_export(st):
     """The wide data of every oTree server, fetched one server after another.
-    Returns ({file name: text}, number of rows); 'all_wide.csv' is all servers in one table."""
-    files, rows, cols = {}, [], ['fanout_instance', 'fanout_session_config']
+    Returns ({file name: text}, number of rows); 'all_wide.csv' is all servers in one table.
+    fanout_session_config is the config of the session the row belongs to. fanout_other_session = 1 marks rows
+    of a session that fanout did not start on that server (one created again on the admin pages)."""
+    files, rows, cols = {}, [], ['fanout_instance', 'fanout_session_config', 'fanout_other_session']
     for i in st['instances']:
         text = http(i['url'] + '/api/export_wide', st['rest_key']).decode('utf-8-sig')
         files[f"inst{i['k']}_wide.csv"] = text
@@ -965,7 +995,10 @@ def collect_export(st):
             if c not in cols:
                 cols.append(c)
         for r in reader:
-            r['fanout_instance'], r['fanout_session_config'] = i['k'], i['session_config']
+            other = bool(r.get('session.code')) and r['session.code'] != i.get('session_code')
+            r['fanout_instance'] = i['k']
+            r['fanout_session_config'] = (r.get('session.config.name') or i['session_config']) if other else i['session_config']
+            r['fanout_other_session'] = int(other)
             rows.append(r)
     buf = io.StringIO(newline='')
     w = csv.DictWriter(buf, fieldnames=cols)

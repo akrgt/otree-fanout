@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fanout import MESSAGES, collect_export, detail, port_open, summarize  # noqa: E402
+from fanout import MESSAGES, collect_export, detail, port_open, room_session, summarize  # noqa: E402
 
 STATE_PATH = Path(sys.argv[1])
 STATE = json.loads(STATE_PATH.read_text())
@@ -86,6 +86,10 @@ def status():
         except Exception as e:  # show the page even if one database cannot be read
             s = dict(k=k, session_config=INST[k]['session_config'], error=type(e).__name__)
         s['assigned'] = counts.get(k, 0)
+        try:   # the session the room leads to; it changes if a session is created again on the admin pages
+            s['room_session'] = room_session(INST[k])
+        except Exception:
+            s['room_session'] = INST[k].get('session_code')
         s['alive'] = port_open(INST[k]['url'])   # the pgid changes on revive; the port does not
         s['admin'] = (f'/desk/open/{k}' if PUBLIC else
                       INST[k]['url'] + '/SessionMonitor/' + INST[k].get('session_code', ''))
@@ -104,6 +108,9 @@ WORDS = dict(
             revived='restarted {n} times', disk='Free disk', no='No. {k}', target='target {n}', reached='target reached',
             down='NOT ANSWERING', admin='admin pages', page='Current page', people='People', round='Round',
             nobody='Nobody is on a page now.', error='database could not be read',
+            moved='The room leads to another session ({c}), not to the one started here ({r}). It was probably created '
+                  'again on the admin pages. The numbers below are for {r}.',
+            noroom='No session is linked to the room (it was probably deleted on the admin pages).',
             export='Download the data of all servers (zip)', busy='A download is already running. Try again in a minute.',
             each='each participant', back='all servers', notyet='Seats not started', label='Label', state='State',
             app='App', group='Group', onpage='On this page', idle='Last request', ago='{t} ago', progress='Progress',
@@ -117,6 +124,8 @@ WORDS = dict(
             revived='復帰 {n} 回', disk='ディスクの空き', no='{k}番', target='目安 {n}', reached='募集を止める目安に到達',
             down='応答なし', admin='管理画面', page='いまのページ', people='人数', round='ラウンド',
             nobody='いまページにいる人はいません', error='データベースを読めません',
+            moved='部屋が別のセッション {c} に付いています（記録は {r}）．管理画面で作り直された可能性があります．下の数字は {r} の分です．',
+            noroom='部屋にセッションが付いていません（管理画面で消された可能性があります）．',
             export='すべての条件のデータをダウンロード（zip）', busy='ほかのダウンロードが進行中です．1分ほど待って，もう一度押してください．',
             each='参加者ごと', back='全体に戻る', notyet='未開始の席', label='ラベル', state='状態',
             app='アプリ', group='グループ', onpage='このページにいる時間', idle='最後の通信', ago='{t} 前', progress='進み具合',
@@ -191,6 +200,8 @@ def page(data):
             tile(W['disk'], f'{m["free_gb"]:.0f} GB', bad=m['free_gb'] < 5), '</div><div class="g">']
     for s in rows:
         ok = s['alive'] and 'error' not in s
+        rec, now_in = INST[s['k']].get('session_code'), s.get('room_session', INST[s['k']].get('session_code'))
+        moved = ok and now_in != rec
         started = s.get('started', 0)
         goal = target or s.get('slots') or 1
         hit = bool(target) and started >= target
@@ -204,7 +215,8 @@ def page(data):
             line += f'　<span class="w">{e(W["reached"])}</span>'
         stats = [(W['playing'], s.get('playing', 0)), (W['waiting'], s.get('waiting', 0)), (W['stale'], s.get('stale', 0)),
                  (W['finished'], s.get('finished', 0))] + list(s.get('counts', {}).items())
-        out.append(f'<div class="c{"" if ok else " ng"}"><h2>{head}</h2><div>{line}</div>'
+        warn = (f'<div class="w">{e(W["moved"].format(c=now_in, r=rec) if now_in else W["noroom"])}</div>' if moved else '')
+        out.append(f'<div class="c{"" if ok and not moved else " ng"}"><h2>{head}</h2>{warn}<div>{line}</div>'
                    f'<div class="b"><div style="width:{min(100, round(100 * started / goal))}%;'
                    f'background:{BAR_HIT if hit else BAR}"></div></div>'
                    '<div class="s">' + ''.join(f'<span>{e(n)} <b>{v}</b></span>' for n, v in stats) + '</div>')
