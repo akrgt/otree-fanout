@@ -455,7 +455,8 @@ def reset(cfg, reset_id=None):
     """Empty every database and start again: new sessions in the same rooms, so the same links work again from
     the start. The same as "down" and "up --fresh" (the old run folder is moved aside, and each database that has
     participants is copied first), except that the watcher keeps running, the admin password and the REST key stay
-    the same, and the labels handed out on the links page stay handed out. The overview's button runs this."""
+    the same. The links page starts again from the first label, as the same links are used again; its earlier
+    lists are kept. The overview's button runs this."""
     old_state = read_state(cfg)
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} reset: stopping the oTree servers and the front desk", flush=True)
     update_state(state_path(cfg), lambda s: s.update(starting=True))   # the watcher keeps its hands off
@@ -466,22 +467,7 @@ def reset(cfg, reset_id=None):
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} reset FAILED; nothing more was done. "
               f'Look at the lines above, then run "up --fresh" or "revive".', flush=True)
         raise
-    if old and (old / 'desk.sqlite3').exists():   # labels handed out before stay handed out
-        db = sqlite3.connect(cfg['run_dir'] / 'desk.sqlite3', timeout=30)
-        db.execute('create table if not exists issued (label text primary key, k integer, t real, batch text)')
-        db.execute('attach database ? as old', (str(old / 'desk.sqlite3'),))
-        n = 0
-        for sql in ('insert or ignore into issued select * from old.issued',   # absent if the old run had no links page
-                    # labels people used are in someone's hands too: the links page does not hand them out again
-                    "insert or ignore into issued select label, k, t, 'used before reset' from old.assign",
-                    "insert or ignore into issued select label, k, t, 'used before reset' from old.assign_old"):
-            try:
-                n += db.execute(sql).rowcount
-            except sqlite3.OperationalError:
-                pass
-        db.commit()
-        db.close()
-        print(f'Labels handed out before, kept: {n}')
+    # the links page starts again from the first label (the same links are used again); its earlier lists are kept
     for name in ('links', 'links.log', 'sessions.log'):
         if old and (old / name).exists():
             (shutil.copytree if (old / name).is_dir() else shutil.copy2)(old / name, cfg['run_dir'] / name)

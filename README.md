@@ -394,8 +394,9 @@ from the start.
 
 - As with `down` and `up --fresh`, the old run folder is moved aside and every database that has
   participants is copied first (`<run_dir>/backup/before_up_<time>/`). Nothing is deleted.
-- Unlike them, the watcher keeps running, the admin password and the REST key stay the same, and
-  the labels handed out on the links page, and those used before, stay handed out.
+- Unlike them, the watcher keeps running and the admin password and the REST key stay the same.
+- The links page starts again from the first label, since the same links are used again; the lists
+  made before are kept and can still be downloaded.
 - A word has to be typed in the box first ("empty" on the English page). If people are on a page
   (active or on a wait page), nothing happens unless the box below is ticked.
 - If the config cannot be read (an environment variable missing, for example), nothing is stopped.
