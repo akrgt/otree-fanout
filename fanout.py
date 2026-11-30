@@ -192,7 +192,15 @@ def caddyfile(cfg, instances):
         # certificates, Caddy 2.10+). Browsers send no SNI when connecting by IP, so make this
         # certificate the one used when no name is given.
         head = ['{', f'    default_sni {domain}', '    cert_issuer acme {', '        profile shortlived', '    }', '}', '']
-    out = head + [f'{domain} {{', '    encode gzip', '    @desk path /join /desk /desk/* /status.json',
+    lang = []
+    if cfg.get('content_language'):
+        # oTree's participant pages say no language (<html> without lang), so browsers may draw kanji with
+        # Chinese glyphs. The Content-Language header is the fallback language of a page (HTML standard);
+        # "?" sets it only when the response has none.
+        if not re.fullmatch(r'[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*', cfg['content_language']):
+            sys.exit('content_language must be a language tag such as "ja"')
+        lang = [f"    header ?Content-Language {cfg['content_language']}"]
+    out = head + [f'{domain} {{', '    encode gzip'] + lang + ['    @desk path /join /desk /desk/* /status.json',
            f'    handle @desk {{\n        reverse_proxy {desk} {{\n{HOLD}        }}\n    }}',
            # A room URL (/room/...) goes to the front desk first, which picks the oTree server. Only the
            # request the desk redirects to (it carries welcome_page_ok=1) is passed on to oTree.

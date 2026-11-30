@@ -157,6 +157,8 @@ database_url = "postgresql://fanout:${FANOUT_DB_PASSWORD}@localhost/fanout_{k}"
         # {k} is replaced by the server number (1, 2, ...); ${FANOUT_DB_PASSWORD} is read from the environment.
         # deploy/setup_ubuntu.sh creates these databases and the password.
 public_url = "https://203.0.113.10"  # the address participants use; leave out when trying things locally
+content_language = "ja"   # optional: oTree's pages state no language, so kanji may be drawn with Chinese glyphs;
+                          # the entrance then sends "Content-Language: ja" (checked in Chrome)
 
 [[instance]]                         # one block per oTree server
 session_config = "condition_a"       # name of a session config in your settings.py

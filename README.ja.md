@@ -107,6 +107,8 @@ database_url = "postgresql://fanout:${FANOUT_DB_PASSWORD}@localhost/fanout_{k}"
         # {k} は oTree の番号（1, 2, …）に，${FANOUT_DB_PASSWORD} は環境変数の値に置き換わる．
         # このデータベースとパスワードは deploy/setup_ubuntu.sh が作る．
 public_url = "https://203.0.113.10"  # 参加者が使うアドレス．手元で試すだけなら書かない
+content_language = "ja"   # 任意．oTree のページは言語を書かないので，漢字が中国語の字形になることがある．
+                          # 書くと入口が「Content-Language: ja」を付ける（Chrome で確認）
 
 [[instance]]                         # oTree 1個につき1つ
 session_config = "condition_a"       # settings.py のセッション設定の名前
