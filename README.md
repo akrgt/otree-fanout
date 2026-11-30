@@ -369,6 +369,22 @@ restarted and nothing is deleted.
   `watch.log` when a room starts to lead to a session that fanout did not create (one created again
   or deleted on oTree's admin pages), so you can tell when it happened.
 
+### Participant links per condition
+
+With `labels` in the config, "Participant links" on the overview (`/desk/links`, always behind the
+admin password) takes a number of links for each condition and downloads a CSV with one link per
+person: `<public address>/room/<that condition's room>?participant_label=<label>`. The label decides
+the condition.
+
+- Labels are taken in the order of the label list, skipping any that were handed out before or used
+  (in the current or an earlier session), so no label is handed out twice.
+- If a condition has too few unused labels left, no links are made at all and the page says how many
+  are left.
+- Each list is kept as `<run_dir>/links/links_<time>.csv` and can be downloaded again from the page;
+  `<run_dir>/links.log` has one line per list with the count and the label range of each condition.
+- fanout does not know about links made and handed out outside it. Put their labels in the table
+  `issued` of `desk.sqlite3` and the page skips them.
+
 ## Keeping servers alive
 
 `watch` checks every oTree server and the front desk every three seconds. When one does not answer,

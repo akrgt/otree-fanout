@@ -7,6 +7,7 @@
   /status.json                the same as JSON
   /desk/export.zip            the data of every server in one zip (always asks for the admin password)
   /desk/sessions              create new sessions (seats per server) in the same rooms (always asks for the password)
+  /desk/links                 hand out labelled links, so many per condition, as a CSV; no label twice (password)
 
 Without "labels" in the config, participants are dealt out one by one in the order of state.json.
 List the conditions as A, B, ..., A, B, ... and they rotate over conditions, and over the servers of
@@ -53,7 +54,10 @@ DB = sqlite3.connect(STATE_PATH.parent / 'desk.sqlite3', check_same_thread=False
 DB.execute('create table if not exists assign (label text primary key, k integer, seq integer, t real)')
 # assignments of earlier sessions (moved here when a new session is created on that server)
 DB.execute('create table if not exists assign_old (label text, k integer, seq integer, t real, session text)')
+# links handed out on the links page (a label is never handed out twice)
+DB.execute('create table if not exists issued (label text primary key, k integer, t real, batch text)')
 DB.commit()
+LINKS_DIR = STATE_PATH.parent / 'links'
 CREATING = threading.Lock()   # one round of new sessions at a time
 LOCK = threading.Lock()
 # Routing by label ("labels" in the config): label -> oTree number. Labels not on the list are refused.
@@ -143,7 +147,17 @@ WORDS = dict(
             s_fail='oTree {k}: oTree did not create the session: {m}',
             s_bad='oTree {k}: the number of seats must be a whole number from 1 to 10000.',
             s_none='Nothing was checked.', s_busy='Sessions are being created from another page. Try again in a moment.',
-            s_mult='oTree makes groups, so the number of seats usually has to be a multiple of the group size.'),
+            s_mult='oTree makes groups, so the number of seats usually has to be a multiple of the group size.',
+            links='Participant links',
+            l_intro='Enter how many links each condition needs. Each link carries its own label, and the label decides the '
+                    'condition (the room in the link is that condition\'s room). Labels that were already handed out or used '
+                    'are skipped, so no label is handed out twice. The list downloads as a CSV and is also kept below.',
+            l_head='condition_no,condition,room,label,link', l_room='Room', l_total='Labels', l_used='Used', l_issued='Handed out', l_next='Next label', l_count='New links',
+            l_go='Make the links (CSV)', l_none='Enter a number for at least one condition.',
+            l_bad='No. {k}: the number of links must be a whole number from 0 to 100000.',
+            l_short='No. {k}: only {m} unused labels are left; nothing was made.', l_past='Lists made so far',
+            l_nolabel='This run has no labels ("labels" in the config), so there are no per-person links. '
+                      'Everyone uses the entrance: {u}'),
     ja=dict(title='実験の状況', at='{t} 時点（10秒ごとに更新）', started='開始した人', seats='席 {n}',
             playing='進行中', waiting='待機ページ', stale='90秒操作なし', finished='最後のページまで進んだ人',
             servers='動いている oTree', load='負荷 {x}', watch='見張り', on='動作中', off='止まっています',
@@ -170,7 +184,17 @@ WORDS = dict(
             s_fail='{k}番：oTree がセッションを作りませんでした：{m}',
             s_bad='{k}番：席の数は1から10000までの整数で入れてください．',
             s_none='印が付いていません．', s_busy='ほかの画面でセッションを作っています．少し待ってから，もう一度押してください．',
-            s_mult='oTree はグループを作るので，席の数はふつう1グループの人数の倍数にします．'))
+            s_mult='oTree はグループを作るので，席の数はふつう1グループの人数の倍数にします．',
+            links='参加者用リンク',
+            l_intro='条件ごとに要るリンクの本数を入れてください．リンクには1本ずつ別のラベルが付き，どの条件に入るかはラベルで決まります'
+                    '（リンクの部屋はその条件の部屋です）．前に出したラベルと使われたラベルは飛ばすので，同じラベルを二度出すことはありません．'
+                    '一覧は CSV でダウンロードされ，下にも残ります．',
+            l_head='条件の番号,条件,部屋,ラベル,リンク', l_room='部屋', l_total='ラベル', l_used='使われた', l_issued='出した', l_next='次のラベル', l_count='出す本数',
+            l_go='リンクを作る（CSV）', l_none='どれかの条件に本数を入れてください．',
+            l_bad='{k}番：本数は0から100000までの整数で入れてください．',
+            l_short='{k}番：使っていないラベルが {m} 本しか残っていません．作っていません．', l_past='これまでに作った一覧',
+            l_nolabel='この実験はラベルを使っていない（設定に labels がない）ので，1人ずつのリンクはありません．'
+                      '全員が入口 {u} を使います．'))
 DASH = STATE.get('dashboard', {})
 W = {**WORDS.get(DASH.get('language', 'en'), WORDS['en']), **({'title': DASH['title']} if DASH.get('title') else {})}
 CSS = ('body{font:15px/1.5 -apple-system,"Hiragino Sans",sans-serif;margin:16px;color:#222;background:#fff}'
@@ -228,7 +252,8 @@ def page(data):
            f'<style>{CSS}</style><h1>{e(W["title"])}</h1>'
            f'<small>{e(W["at"].format(t=clock(data["t"])))}</small>　'
            f'<a class="btn" href="/desk/export.zip" target="_top">{e(W["export"])}</a>'
-           f'<a class="btn" href="/desk/sessions" target="_top">{e(W["sessions"])}</a><div class="k">',
+           f'<a class="btn" href="/desk/sessions" target="_top">{e(W["sessions"])}</a>'
+           f'<a class="btn" href="/desk/links" target="_top">{e(W["links"])}</a><div class="k">',
            tile(W['started'], tot('started'), W['seats'].format(n=tot('slots'))),
            tile(W['playing'], tot('playing')), tile(W['waiting'], tot('waiting')), tile(W['stale'], tot('stale')),
            tile(W['finished'], tot('finished'))]
@@ -457,6 +482,100 @@ def create_sessions(form):
         CREATING.release()
 
 
+LAST_L = dict(lines=[])   # errors of the last try on the links page (shown once)
+
+
+def label_list(k):
+    """The labels of oTree server k, in the order of its label file."""
+    return Path(INST[k]['label_file']).read_text().split()
+
+
+def taken():
+    """Labels that must not be handed out again: handed out before, or used in this or an earlier session."""
+    return {r[0] for r in DB.execute('select label from issued union select label from assign '
+                                     'union select label from assign_old')}
+
+
+def page_links():
+    e = html.escape
+    base = (PUBLIC or STATE.get('desk_url', '')).rstrip('/')
+    out = [f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+           f'<title>{e(W["links"])}</title><style>{CSS}input[type=number]{{width:6em}}</style>'
+           f'<h1>{e(W["links"])}</h1><a class="btn" href="/desk" target="_top">{e(W["back"])}</a>']
+    if not BY_LABEL:
+        return ''.join(out) + f'<p>{e(W["l_nolabel"].format(u=base + "/join"))}</p>'
+    lines, LAST_L['lines'] = LAST_L['lines'], []
+    if lines:
+        out.append('<div class="d">' + ''.join(f'<div class="w">{e(t)}</div>' for t in lines) + '</div>')
+    with LOCK:
+        gone = taken()
+        issued = dict(DB.execute('select k, count(*) from issued group by k').fetchall())
+        used = dict(DB.execute('select k, count(distinct label) from (select label, k from assign '
+                               'union select label, k from assign_old) group by k').fetchall())
+    out.append(f'<p>{e(W["l_intro"])}</p><form method="post" action="/desk/links">'
+               f'<input type="hidden" name="t" value="{token()}"><div class="d"><table>'
+               f'<tr><th>{e(W["no"].format(k=""))}<th>{e(W["s_cond"])}<th>{e(W["l_room"])}<th class="n">{e(W["l_total"])}'
+               f'<th class="n">{e(W["l_issued"])}<th class="n">{e(W["l_used"])}<th>{e(W["l_next"])}<th>{e(W["l_count"])}</tr>')
+    for k in ORDER:
+        labels = label_list(k)
+        nxt = next((x for x in labels if x not in gone), '-')
+        out.append(f'<tr><td>{k}<td>{e(INST[k]["session_config"])}<td>{e(INST[k].get("room", STATE["room"]))}'
+                   f'<td class="n">{len(labels)}<td class="n">{issued.get(k, 0)}<td class="n">{used.get(k, 0)}'
+                   f'<td>{e(nxt)}<td><input type="number" name="n{k}" min="0" max="100000" value="0"></tr>')
+    out.append(f'</table></div><p><button type="submit" style="padding:6px 16px;font-weight:600">{e(W["l_go"])}</button></p></form>')
+    past = sorted(LINKS_DIR.glob('links_*.csv'), reverse=True) if LINKS_DIR.is_dir() else []
+    if past:
+        out.append(f'<div class="d"><h2>{e(W["l_past"])}</h2>' + ''.join(
+            f'<div><a href="/desk/links/{e(p.name)}">{e(p.name)}</a> <small>{sum(1 for _ in open(p, encoding="utf-8-sig")) - 1}</small></div>'
+            for p in past) + '</div>')
+    return ''.join(out)
+
+
+def make_links(form):
+    """Hand out new labelled links. Returns (file name, CSV text) or (None, [error lines])."""
+    want, errors = {}, []
+    for k in ORDER:
+        raw = (form.get(f'n{k}') or ['0'])[0].strip() or '0'
+        if not raw.isdigit() or int(raw) > 100000:
+            errors.append(W['l_bad'].format(k=k))
+        elif int(raw):
+            want[k] = int(raw)
+    if errors or not want:
+        return None, errors or [W['l_none']]
+    base = (PUBLIC or STATE.get('desk_url', '')).rstrip('/')
+    with LOCK:
+        gone = taken()
+        picked = {}
+        for k, n in want.items():
+            free = [x for x in label_list(k) if x not in gone]
+            if len(free) < n:
+                errors.append(W['l_short'].format(k=k, m=len(free)))
+            picked[k] = free[:n]
+        if errors:
+            return None, errors
+        LINKS_DIR.mkdir(exist_ok=True)
+        stem, n = time.strftime('links_%Y%m%d_%H%M%S'), 1
+        name = stem + '.csv'
+        while (LINKS_DIR / name).exists():   # two lists within one second
+            n += 1
+            name = f'{stem}_{n}.csv'
+        t = time.time()
+        rows = [W['l_head']]
+        for k, labels in picked.items():
+            room = INST[k].get('room', STATE['room'])
+            for x in labels:
+                DB.execute('insert into issued values (?,?,?,?)', (x, k, t, name))
+                rows.append(f"{k},{INST[k]['session_config']},{room},{x},"
+                            f"{base}/room/{room}?{urllib.parse.urlencode({'participant_label': x})}")
+        text = '\n'.join(rows) + '\n'
+        (LINKS_DIR / name).write_text('﻿' + text, encoding='utf-8')   # BOM: Excel reads the UTF-8 correctly
+        DB.commit()
+    with open(STATE_PATH.parent / 'links.log', 'a') as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {name}: "
+                + ', '.join(f'oTree {k} {len(v)} links ({v[0]} to {v[-1]})' for k, v in picked.items()) + '\n')
+    return name, text
+
+
 class H(BaseHTTPRequestHandler):
     def send(self, code, body, ctype='text/html; charset=utf-8', location=None, cookies=(), auth=False, filename=None):
         if isinstance(body, str):
@@ -517,7 +636,8 @@ class H(BaseHTTPRequestHandler):
             if BY_LABEL:
                 return self.say(403, 'reopen')
             return self.send(302, '', location='/join')
-        if (PUBLIC or u.path in ('/desk/export.zip', '/desk/sessions')) and not self.authed():
+        if (PUBLIC or u.path in ('/desk/export.zip', '/desk/sessions') or u.path.startswith('/desk/links')) \
+                and not self.authed():
             # everything below is for the experimenter; ask for the password when public, and for the data always
             return self.send(401, 'password required', auth=True)
         if u.path == '/desk/export.zip':
@@ -544,6 +664,11 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, page(status()))
         if u.path == '/desk/sessions':
             return self.send(200, page_sessions())
+        if u.path == '/desk/links':
+            return self.send(200, page_links())
+        m = re.fullmatch(r'/desk/links/(links_\d{8}_\d{6}(?:_\d+)?\.csv)', u.path)
+        if m and (LINKS_DIR / m.group(1)).is_file():
+            return self.send(200, (LINKS_DIR / m.group(1)).read_bytes(), 'text/csv; charset=utf-8', filename=m.group(1))
         m = re.fullmatch(r'/desk/inst/(\d+)', u.path)
         if m and int(m.group(1)) in INST:
             return self.send(200, page_one(int(m.group(1)), (urllib.parse.parse_qs(u.query).get('sort') or [''])[0]))
@@ -555,9 +680,9 @@ class H(BaseHTTPRequestHandler):
         self.send(404, 'not found')
 
     def do_POST(self):
-        """Only the form of the sessions page (password, the form's own token, and a request from this site)."""
+        """Only the forms of the sessions and links pages (password, the form's own token, and a request from this site)."""
         u = urllib.parse.urlparse(self.path)
-        if u.path != '/desk/sessions':
+        if u.path not in ('/desk/sessions', '/desk/links'):
             return self.send(404, 'not found')
         if not self.authed():
             return self.send(401, 'password required', auth=True)
@@ -570,6 +695,14 @@ class H(BaseHTTPRequestHandler):
         form = urllib.parse.parse_qs(self.rfile.read(size).decode('utf-8', 'replace'))
         if not hmac.compare_digest((form.get('t') or [''])[0], token()):
             return self.send(403, 'forbidden')
+        if u.path == '/desk/links':
+            if not BY_LABEL:
+                return self.send(303, '', location='/desk/links')
+            name, result = make_links(form)
+            if name is None:
+                LAST_L['lines'] = result
+                return self.send(303, '', location='/desk/links')
+            return self.send(200, '﻿' + result, 'text/csv; charset=utf-8', filename=name)
         LAST['lines'] = create_sessions(form)
         self.send(303, '', location='/desk/sessions')
 
