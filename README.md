@@ -347,6 +347,28 @@ through Caddy 2.11.9 while the front desk was restarted twice; a probe of the en
 second got an answer all 400 times, and all 120 got in. Without a proxy in front, someone who
 arrives in that instant (well under a second) can get a connection error.
 
+### New sessions without restarting
+
+"Create new sessions" on the overview (`/desk/sessions`, always behind the admin password) lists every
+oTree server with its config, its session, its seats, and how many people are still in progress.
+Tick the servers, enter the number of seats for each, and press the button: each ticked server gets
+a new session of its own config, in its room, through oTree's REST API. The room links stay the same
+and now lead to the new sessions, so the links already handed out keep working. Nothing is
+restarted and nothing is deleted.
+
+- The overview, the per-participant pages and the seat count of the front desk follow the new
+  session. The old session and its data stay in the database; the export keeps every session that
+  fanout created (`fanout_other_session` = 0) and marks only sessions created elsewhere, e.g. on
+  oTree's admin pages.
+- A server where people are still in progress is skipped unless "create even where people are
+  still in progress" is ticked. Those people can finish in the old session, but anyone who opens the
+  room link again starts over in the new one.
+- oTree refuses a number of seats that does not fit its groups (usually a multiple of the group
+  size); the page shows oTree's message.
+- Each new session is written to `<run_dir>/sessions.log`. The watcher also writes a line to
+  `watch.log` when a room starts to lead to a session that fanout did not create (one created again
+  or deleted on oTree's admin pages), so you can tell when it happened.
+
 ## Keeping servers alive
 
 `watch` checks every oTree server and the front desk every three seconds. When one does not answer,

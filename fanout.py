@@ -115,6 +115,41 @@ def read_state(cfg):
     return json.loads(state_path(cfg).read_text())
 
 
+def update_state(path, change):
+    """Read state.json, apply change(state) and write it back, under a lock. The front desk (new sessions) and
+    the watcher (revived servers) both write it; each changes only its own fields, so neither undoes the other."""
+    import fcntl
+    path = Path(path)
+    with open(path.with_name(path.name + '.lock'), 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        st = json.loads(path.read_text())
+        change(st)
+        tmp = path.with_name(path.name + '.tmp')
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            f.write(json.dumps(st, indent=1))
+        tmp.replace(path)
+        return st
+
+
+def new_session(path, k, n):
+    """Create a new session of oTree server k's own config in its room, for n participants, and record it in
+    state.json (the overview and the export follow it). oTree makes the room lead to the new session; the old
+    session and its data stay in the database. Returns the new session code."""
+    st = json.loads(Path(path).read_text())
+    i = next(j for j in st['instances'] if j['k'] == k)
+    r = json.loads(http(i['url'] + '/api/sessions', st['rest_key'], dict(
+        session_config_name=i['session_config'], num_participants=n, room_name=i['room'])))
+
+    def record(s):
+        for j in s['instances']:
+            if j['k'] == k:
+                j.setdefault('sessions', [j['session_code']] if j.get('session_code') else []).append(r['code'])
+                j.update(session_code=r['code'], n=n)
+    update_state(path, record)
+    return r['code']
+
+
 def http(url, key=None, data=None, timeout=120):
     headers = {'Content-Type': 'application/json'}
     if key:
@@ -358,6 +393,7 @@ def up(cfg, fresh=False):
         r = json.loads(http(i['url'] + '/api/sessions', key, dict(
             session_config_name=i['session_config'], num_participants=i['n'], room_name=i['room'])))
         i['session_code'] = r['code']
+        i['sessions'] = [r['code']]   # every session fanout has created on this server (the export keeps them all)
         print(f"oTree {i['k']}: {i['url']}  {i['session_config']}  {i['n']} participants  session {r['code']}"
               + (f"  cores {','.join(map(str, i['cpu']))}" if i.get('cpu') else ''))
     state_path(cfg).write_text(json.dumps(state, indent=1))
@@ -458,7 +494,7 @@ def revive_instance(cfg, st, i):
                          stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                          preexec_fn=pinned(i.get('cpu')))  # the cores chosen at "up" (cpu in the config)
     i['pgid'] = p.pid
-    state_path(cfg).write_text(json.dumps(st, indent=1))
+    update_state(state_path(cfg), lambda s: [j.update(pgid=p.pid) for j in s['instances'] if j['k'] == i['k']])
     for _ in range(120):
         try:
             http(i['url'] + '/api/otree_version', st['rest_key'], timeout=3)
@@ -476,7 +512,7 @@ def revive_desk(cfg, st):
     p = subprocess.Popen([sys.executable, str(HERE / 'desk.py'), str(state_path(cfg)), cfg['host'],
                           str(cfg['desk_port'])], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     st['desk_pgid'] = p.pid
-    state_path(cfg).write_text(json.dumps(st, indent=1))
+    update_state(state_path(cfg), lambda s: s.update(desk_pgid=p.pid))
     for _ in range(40):
         if port_open(st['desk_url']):
             return True
@@ -491,24 +527,21 @@ def restart_desk(cfg):
     st = read_state(cfg)
     if st.get('stopped'):
         sys.exit('This run was stopped by "down"; use "revive" (same data) or "up" (new, empty databases).')
-    st.update(dashboard=cfg.get('dashboard', {}), messages=cfg['messages'], starting=True)  # the watcher keeps off
-    state_path(cfg).write_text(json.dumps(st, indent=1))
+    st = update_state(state_path(cfg), lambda s: s.update(dashboard=cfg.get('dashboard', {}), messages=cfg['messages'],
+                                                          starting=True))  # the watcher keeps off
     try:
         ok = revive_desk(cfg, st)
     finally:
-        st.pop('starting', None)
-        state_path(cfg).write_text(json.dumps(st, indent=1))
+        update_state(state_path(cfg), lambda s: s.pop('starting', None))
     print('The front desk is running again with the settings of the config.' if ok else 'DID NOT START, see desk.log')
 
 
 def revive(cfg):
     """Restart whatever is not answering. Servers that answer are left alone."""
-    st = read_state(cfg)
-    if st.pop('stopped', None):  # "down" had stopped this run; "revive" starts it again with the same data
+    if read_state(cfg).get('stopped'):  # "down" had stopped this run; "revive" starts it again with the same data
         print('This run had been stopped by "down"; starting it again with the same data.')
     # While this command works, a running watcher must not start the same servers a second time.
-    st['starting'] = True
-    state_path(cfg).write_text(json.dumps(st, indent=1))
+    st = update_state(state_path(cfg), lambda s: (s.pop('stopped', None), s.update(starting=True)))
     n = 0
     try:
         for i in st['instances']:
@@ -522,8 +555,7 @@ def revive(cfg):
             n += 1
             print('front desk was dead:', 'running again' if revive_desk(cfg, st) else 'DID NOT START, see desk.log')
     finally:
-        st.pop('starting', None)
-        state_path(cfg).write_text(json.dumps(st, indent=1))
+        update_state(state_path(cfg), lambda s: s.pop('starting', None))
     if not n:
         print('Everything answers; nothing was restarted.')
 
@@ -738,7 +770,7 @@ def watch(cfg, every=3, max_revives=5, window=600, retry_every=60):
     if every_s:
         threading.Thread(target=backup_loop, args=(max(30, every_s),), daemon=True).start()
     say('the watcher has started' + (f'; copying the databases every {max(30, every_s)} s' if every_s else ''))
-    idle = None
+    idle, tick, rooms = None, 0, {}
     try:
         while True:
             if run.exists() and not pid_file.exists():  # also after "up" has moved the old run folder aside
@@ -770,6 +802,17 @@ def watch(cfg, every=3, max_revives=5, window=600, retry_every=60):
             if not port_open(st['desk_url']) and may_revive('desk', 'front desk', 'desk.log'):
                 ok = revive_desk(cfg, st)
                 say('front desk was dead; ' + ('running again' if ok else 'revive FAILED'))
+            tick += 1
+            if tick % 10 == 1:   # about every 30 s: note when a room is moved to a session fanout did not create
+                for i in st['instances']:
+                    try:
+                        now_in = room_session(i)
+                    except Exception:
+                        continue
+                    if now_in != rooms.get(i['k'], i.get('session_code')) and now_in != i.get('session_code'):
+                        say(f"oTree {i['k']} ({i['session_config']}): the room now leads to session {now_in}, not to "
+                            f"{i.get('session_code')} (created again or deleted on the admin pages?)")
+                    rooms[i['k']] = now_in
             time.sleep(every)
     finally:
         if pid_file.exists() and pid_file.read_text().strip() == str(os.getpid()):
@@ -1002,8 +1045,9 @@ def collect_export(st):
         for c in reader.fieldnames or []:
             if c not in cols:
                 cols.append(c)
+        ours = i.get('sessions') or [i.get('session_code')]   # sessions created by "up" or by the desk
         for r in reader:
-            other = bool(r.get('session.code')) and r['session.code'] != i.get('session_code')
+            other = bool(r.get('session.code')) and r['session.code'] not in ours
             r['fanout_instance'] = i['k']
             r['fanout_session_config'] = (r.get('session.config.name') or i['session_config']) if other else i['session_config']
             r['fanout_other_session'] = int(other)

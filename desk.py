@@ -6,6 +6,7 @@
   /desk/inst/<k>              one row per participant of oTree server k (page, round, group, time since the last request)
   /status.json                the same as JSON
   /desk/export.zip            the data of every server in one zip (always asks for the admin password)
+  /desk/sessions              create new sessions (seats per server) in the same rooms (always asks for the password)
 
 Without "labels" in the config, participants are dealt out one by one in the order of state.json.
 List the conditions as A, B, ..., A, B, ... and they rotate over conditions, and over the servers of
@@ -31,18 +32,29 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fanout import MESSAGES, collect_export, detail, port_open, room_session, summarize  # noqa: E402
+from fanout import MESSAGES, collect_export, detail, new_session, port_open, room_session, summarize  # noqa: E402
 
 STATE_PATH = Path(sys.argv[1])
 STATE = json.loads(STATE_PATH.read_text())
 INST = {i['k']: i for i in STATE['instances']}
+
+
+def reload_state():
+    """Take state.json again (after new sessions were created on the sessions page)."""
+    STATE.update(json.loads(STATE_PATH.read_text()))   # in place: other requests are reading these at the same time
+    INST.update({i['k']: i for i in STATE['instances']})
+    CACHE['t'] = 0
+    CACHE_D.clear()
 ORDER = [i['k'] for i in STATE['instances']]
 MSG = {**MESSAGES, **STATE.get('messages', {})}
 PUBLIC = (STATE.get('public_url') or '').rstrip('/')   # public address; if set, routing is done by cookie
 SECURE = '; Secure' if PUBLIC.startswith('https') else ''
 DB = sqlite3.connect(STATE_PATH.parent / 'desk.sqlite3', check_same_thread=False)
 DB.execute('create table if not exists assign (label text primary key, k integer, seq integer, t real)')
+# assignments of earlier sessions (moved here when a new session is created on that server)
+DB.execute('create table if not exists assign_old (label text, k integer, seq integer, t real, session text)')
 DB.commit()
+CREATING = threading.Lock()   # one round of new sessions at a time
 LOCK = threading.Lock()
 # Routing by label ("labels" in the config): label -> oTree number. Labels not on the list are refused.
 BY_LABEL = STATE.get('route') == 'label'
@@ -117,7 +129,21 @@ WORDS = dict(
             marks='Marks', sort='Order', s_watch='needs attention first', s_label='label', s_page='progress',
             s_group='group', members='People', longest='Longest without a request', groups='Groups',
             apps='Apps (people who have not reached the last page)', participants='Participants who have started', nostart='Nobody has started yet.',
-            st=dict(playing='active', waiting='wait page', stale='no request', finished='last page')),
+            st=dict(playing='active', waiting='wait page', stale='no request', finished='last page'),
+            sessions='Create new sessions',
+            s_intro='Each checked oTree server gets a new session of its own config, in its room, with the number of seats '
+                    'entered. The room links stay the same and lead to the new session. The old session and its data stay '
+                    'in the database, and the export keeps them.',
+            s_cond='Config', s_now='Session now', s_seats='Seats now', s_active='Still in progress', s_new='New seats',
+            s_make='Create', s_link='Room link', s_go='Create the checked sessions',
+            s_force='Create even where people are still in progress. They can finish in the old session, but anyone '
+                    'who opens the room link again starts over in the new one.',
+            s_done='oTree {k}: new session {c} with {n} seats.',
+            s_skip='oTree {k}: not created; {a} people are still in progress (tick the box at the bottom to create anyway).',
+            s_fail='oTree {k}: oTree did not create the session: {m}',
+            s_bad='oTree {k}: the number of seats must be a whole number from 1 to 10000.',
+            s_none='Nothing was checked.', s_busy='Sessions are being created from another page. Try again in a moment.',
+            s_mult='oTree makes groups, so the number of seats usually has to be a multiple of the group size.'),
     ja=dict(title='実験の状況', at='{t} 時点（10秒ごとに更新）', started='開始した人', seats='席 {n}',
             playing='進行中', waiting='待機ページ', stale='90秒操作なし', finished='最後のページまで進んだ人',
             servers='動いている oTree', load='負荷 {x}', watch='見張り', on='動作中', off='止まっています',
@@ -132,7 +158,19 @@ WORDS = dict(
             marks='印', sort='並び順', s_watch='注意が要る順', s_label='ラベル', s_page='進み具合',
             s_group='グループ', members='人数', longest='通信がない最長の時間', groups='グループごと',
             apps='アプリごと（最後のページに着いていない人）', participants='開始した参加者', nostart='まだ誰も開始していません',
-            st=dict(playing='進行中', waiting='待機ページ', stale='操作なし', finished='最後のページ')))
+            st=dict(playing='進行中', waiting='待機ページ', stale='操作なし', finished='最後のページ'),
+            sessions='セッションを作り直す',
+            s_intro='印を付けた oTree に，その条件の新しいセッションを，入れた席の数で部屋に作ります．部屋のリンクは同じままで，'
+                    '新しいセッションにつながります．前のセッションとそのデータはデータベースに残り，書き出しにも入ります．',
+            s_cond='条件', s_now='いまのセッション', s_seats='いまの席', s_active='途中の人', s_new='新しい席の数',
+            s_make='作る', s_link='部屋のリンク', s_go='印を付けたセッションを作る',
+            s_force='途中の人がいても作る．途中の人は前のセッションで最後まで進めますが，部屋のリンクを開き直した人は新しいセッションで最初からになります．',
+            s_done='{k}番：新しいセッション {c} を {n} 席で作りました．',
+            s_skip='{k}番：作っていません．途中の人が {a} 人います（それでも作るときは，下の欄に印を付けてください）．',
+            s_fail='{k}番：oTree がセッションを作りませんでした：{m}',
+            s_bad='{k}番：席の数は1から10000までの整数で入れてください．',
+            s_none='印が付いていません．', s_busy='ほかの画面でセッションを作っています．少し待ってから，もう一度押してください．',
+            s_mult='oTree はグループを作るので，席の数はふつう1グループの人数の倍数にします．'))
 DASH = STATE.get('dashboard', {})
 W = {**WORDS.get(DASH.get('language', 'en'), WORDS['en']), **({'title': DASH['title']} if DASH.get('title') else {})}
 CSS = ('body{font:15px/1.5 -apple-system,"Hiragino Sans",sans-serif;margin:16px;color:#222;background:#fff}'
@@ -189,7 +227,8 @@ def page(data):
            f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>{e(W["title"])}</title>'
            f'<style>{CSS}</style><h1>{e(W["title"])}</h1>'
            f'<small>{e(W["at"].format(t=clock(data["t"])))}</small>　'
-           f'<a class="btn" href="/desk/export.zip" target="_top">{e(W["export"])}</a><div class="k">',
+           f'<a class="btn" href="/desk/export.zip" target="_top">{e(W["export"])}</a>'
+           f'<a class="btn" href="/desk/sessions" target="_top">{e(W["sessions"])}</a><div class="k">',
            tile(W['started'], tot('started'), W['seats'].format(n=tot('slots'))),
            tile(W['playing'], tot('playing')), tile(W['waiting'], tot('waiting')), tile(W['stale'], tot('stale')),
            tile(W['finished'], tot('finished'))]
@@ -337,6 +376,87 @@ def page_one(k, sort):
     return ''.join(out)
 
 
+LAST = dict(lines=[])   # what the last round of new sessions did (shown once on the sessions page)
+
+
+def token():
+    """Hidden field of the sessions form, so that another site cannot make the browser send it."""
+    return hmac.new(STATE['admin_password'].encode(), b'fanout-sessions', 'sha256').hexdigest()
+
+
+def page_sessions():
+    e = html.escape
+    data = status()
+    base = (PUBLIC or STATE.get('desk_url', '')).rstrip('/')
+    out = [f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+           f'<title>{e(W["sessions"])}</title><style>{CSS}input[type=number]{{width:6em}}</style>'
+           f'<h1>{e(W["sessions"])}</h1><a class="btn" href="/desk" target="_top">{e(W["back"])}</a>']
+    lines, LAST['lines'] = LAST['lines'], []
+    if lines:
+        out.append('<div class="d">' + ''.join(f'<div class="{"" if ok else "w"}">{e(t)}</div>' for ok, t in lines) + '</div>')
+    out.append(f'<p>{e(W["s_intro"])}<br><small>{e(W["s_mult"])}</small></p>'
+               f'<form method="post" action="/desk/sessions"><input type="hidden" name="t" value="{token()}">'
+               f'<div class="d"><table><tr><th>{e(W["s_make"])}<th>{e(W["no"].format(k=""))}<th>{e(W["s_cond"])}'
+               f'<th>{e(W["s_now"])}<th class="n">{e(W["s_seats"])}<th class="n">{e(W["started"])}'
+               f'<th class="n">{e(W["s_active"])}<th>{e(W["s_new"])}<th>{e(W["s_link"])}</tr>')
+    for s in data['instances']:
+        k, i = s['k'], INST[s['k']]
+        active = s.get('started', 0) - s.get('finished', 0)
+        link = f"{base}/room/{i.get('room', STATE['room'])}"
+        out.append(f'<tr><td><input type="checkbox" name="make" value="{k}"><td>{k}<td>{e(i["session_config"])}'
+                   f'<td>{e(i.get("session_code", ""))}<td class="n">{s.get("slots", "-")}<td class="n">{s.get("started", "-")}'
+                   f'<td class="n{" w" if active else ""}">{active}'
+                   f'<td><input type="number" name="n{k}" min="1" max="10000" value="{i["n"]}">'
+                   f'<td><small>{e(link)}</small></tr>')
+    out.append(f'</table></div><p><label><input type="checkbox" name="force" value="1"> {e(W["s_force"])}</label></p>'
+               f'<p><button type="submit" style="padding:6px 16px;font-weight:600">{e(W["s_go"])}</button></p></form>')
+    return ''.join(out)
+
+
+def create_sessions(form):
+    """Create the sessions asked for on the sessions page. Returns [(ok, line)] for the page."""
+    import urllib.error
+    if not CREATING.acquire(blocking=False):
+        return [(False, W['s_busy'])]
+    try:
+        reload_state()
+        data = {s['k']: s for s in status()['instances']}
+        lines = []
+        for k in sorted({int(v) for v in form.get('make', []) if v.isdigit() and int(v) in INST}):
+            raw = (form.get(f'n{k}') or [''])[0].strip()
+            if not raw.isdigit() or not 1 <= int(raw) <= 10000:
+                lines.append((False, W['s_bad'].format(k=k)))
+                continue
+            n, s = int(raw), data.get(k, {})
+            active = s.get('started', 0) - s.get('finished', 0)
+            if active and not form.get('force'):
+                lines.append((False, W['s_skip'].format(k=k, a=active)))
+                continue
+            old = INST[k].get('session_code', '')
+            try:
+                code = new_session(STATE_PATH, k, n)
+            except urllib.error.HTTPError as err:
+                msg = err.read().decode('utf-8', 'replace').strip().splitlines()
+                lines.append((False, W['s_fail'].format(k=k, m=(msg[-1] if msg else str(err.code))[:300])))
+                continue
+            except Exception as err:
+                lines.append((False, W['s_fail'].format(k=k, m=type(err).__name__)))
+                continue
+            with LOCK:   # seats are counted again from zero for the new session
+                DB.execute('insert into assign_old select label, k, seq, t, ? from assign where k = ?', (old, k))
+                DB.execute('delete from assign where k = ?', (k,))
+                DB.commit()
+            line = W['s_done'].format(k=k, c=code, n=n)
+            lines.append((True, line))
+            with open(STATE_PATH.parent / 'sessions.log', 'a') as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} oTree {k} ({INST[k]['session_config']}): "
+                        f"new session {code} with {n} seats (was {old})\n")
+        reload_state()
+        return lines or [(False, W['s_none'])]
+    finally:
+        CREATING.release()
+
+
 class H(BaseHTTPRequestHandler):
     def send(self, code, body, ctype='text/html; charset=utf-8', location=None, cookies=(), auth=False, filename=None):
         if isinstance(body, str):
@@ -397,7 +517,7 @@ class H(BaseHTTPRequestHandler):
             if BY_LABEL:
                 return self.say(403, 'reopen')
             return self.send(302, '', location='/join')
-        if (PUBLIC or u.path == '/desk/export.zip') and not self.authed():
+        if (PUBLIC or u.path in ('/desk/export.zip', '/desk/sessions')) and not self.authed():
             # everything below is for the experimenter; ask for the password when public, and for the data always
             return self.send(401, 'password required', auth=True)
         if u.path == '/desk/export.zip':
@@ -422,6 +542,8 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, json.dumps(status(), ensure_ascii=False), 'application/json')
         if u.path in ('/', '/desk'):
             return self.send(200, page(status()))
+        if u.path == '/desk/sessions':
+            return self.send(200, page_sessions())
         m = re.fullmatch(r'/desk/inst/(\d+)', u.path)
         if m and int(m.group(1)) in INST:
             return self.send(200, page_one(int(m.group(1)), (urllib.parse.parse_qs(u.query).get('sort') or [''])[0]))
@@ -431,6 +553,25 @@ class H(BaseHTTPRequestHandler):
             return self.send(302, '', location=f"{PUBLIC or INST[k]['url']}/SessionMonitor/{INST[k].get('session_code', '')}",
                              cookies=[f'fanout_inst={k}; Path=/; Max-Age=86400; SameSite=Lax; HttpOnly{SECURE}'])
         self.send(404, 'not found')
+
+    def do_POST(self):
+        """Only the form of the sessions page (password, the form's own token, and a request from this site)."""
+        u = urllib.parse.urlparse(self.path)
+        if u.path != '/desk/sessions':
+            return self.send(404, 'not found')
+        if not self.authed():
+            return self.send(401, 'password required', auth=True)
+        origin = self.headers.get('Origin')
+        if origin and origin != 'null' and urllib.parse.urlparse(origin).netloc != self.headers.get('Host'):
+            return self.send(403, 'forbidden')
+        size = int(self.headers.get('Content-Length') or 0)
+        if size > 100_000:
+            return self.send(413, 'too large')
+        form = urllib.parse.parse_qs(self.rfile.read(size).decode('utf-8', 'replace'))
+        if not hmac.compare_digest((form.get('t') or [''])[0], token()):
+            return self.send(403, 'forbidden')
+        LAST['lines'] = create_sessions(form)
+        self.send(303, '', location='/desk/sessions')
 
     def log_message(self, *a):
         pass
