@@ -201,8 +201,12 @@ Your app code (pages, models, templates) is used as it is. A few things to check
 `export` downloads oTree's "all apps (wide)" CSV from every server and stacks them into one file,
 adding the columns `fanout_instance` (server number) and `fanout_session_config`. As in oTree's own
 export, there is one row per seat, including seats nobody used; `participant.visited` tells them
-apart. The same files can be downloaded from the overview page (`/desk`, "Download the data of all
-servers (zip)", i.e. `/desk/export.zip`: one CSV per server plus `all_wide.csv`; it always asks for
+apart. It also writes the long form, one file per app, `long_<app>.csv`: one row per participant and
+round (the shape of oTree's per-app export), with the participant. and session. columns, `round_number`,
+and that app's player., group. and subsession. columns; participants of servers that do not run the app
+are left out. The same files can be downloaded from the overview page (`/desk`, "Download the data of all
+servers (zip, wide and long)", i.e. `/desk/export.zip`: one CSV per server, `all_wide.csv` and the
+`long_<app>.csv` files; it always asks for
 the admin password and serves one download at a time). During a study, the participants of a server
 wait while its data is read: with seven servers of 300 seats (2,100 rows, 300 simulated participants
 under way on one of them) a download took 1.4 to 1.7 seconds and a light request to the busy server
@@ -298,6 +302,11 @@ servers answer, the machine's load, whether `watch` is running and how often it 
 something, and the free disk space. Below it is one card per oTree server with its head counts, the
 pages participants are on (with round numbers), and a link to that server's admin pages. A server
 that does not answer gets a red border.
+
+At the bottom, "Load" (Linux only) shows, every five seconds, the CPU and memory of each oTree server, of the
+database and of the front desk, and how long one small request to each oTree server takes, with the highest value of
+the last five minutes. One oTree server can use about one core only, so one near 100% or one that answers slowly is
+crowded; its row turns red. "Each core" shows the use of every core; its bar turns yellow from 60% and red from 80%. The top row also shows the CPU and memory of the whole machine.
 
 Each oTree server's admin pages also get a "Report" tab that shows this overview, so you can move
 between one server and the whole study. The tab is added to the copy of the project, in the first

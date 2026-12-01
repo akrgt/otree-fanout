@@ -370,6 +370,7 @@ def up(cfg, fresh=False, keep=None, reset_id=None):
         subprocess.run([cfg['otree'], 'resetdb', '--noinput'], cwd=d, env=env, check=True,
                        stdout=subprocess.DEVNULL)
         log = open(d / 'server.log', 'w')
+        raise_nofile()   # also when "up" or "reset" is run from a shell that has the default limit of 1,024
         p = subprocess.Popen([cfg['otree'], 'prodserver', f"{cfg['host']}:{port}"], cwd=d, env=env,
                              stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                              preexec_fn=pinned(spec['cpu']))
@@ -498,11 +499,12 @@ def health(inst, key):
 def group_members(pgid, word='otree'):
     """Pids in process group pgid whose command line contains word. After a reboot a pgid may belong to
     some other program, so nothing is killed on the pgid alone."""
-    out = subprocess.run(['ps', '-eo', 'pid=,pgid=,args='], capture_output=True, text=True).stdout
+    out = subprocess.run(['ps', '-eo', 'pid=,pgid=,stat=,args='], capture_output=True, text=True).stdout
     pids = []
     for line in out.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) == 3 and parts[1] == str(pgid) and word in parts[2]:
+        parts = line.split(None, 3)
+        # a zombie ("<defunct>") has already stopped; it only waits for its parent (e.g. the watcher) to collect it
+        if len(parts) == 4 and parts[1] == str(pgid) and not parts[2].startswith('Z') and word in parts[3]:
             pids.append(int(parts[0]))
     return pids
 
@@ -824,8 +826,19 @@ def watch(cfg, every=3, max_revives=5, window=600, retry_every=60):
         threading.Thread(target=backup_loop, args=(max(30, every_s),), daemon=True).start()
     say('the watcher has started' + (f'; copying the databases every {max(30, every_s)} s' if every_s else ''))
     idle, tick, rooms = None, 0, {}
+    mine = set()   # servers this watcher started again; it collects them when they stop (else they stay as zombies)
+
+    def collect():
+        for pid in list(mine):
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    mine.discard(pid)
+            except ChildProcessError:
+                mine.discard(pid)
+
     try:
         while True:
+            collect()
             if run.exists() and not pid_file.exists():  # also after "up" has moved the old run folder aside
                 pid_file.write_text(str(os.getpid()))
             st, why = current()
@@ -849,11 +862,13 @@ def watch(cfg, every=3, max_revives=5, window=600, retry_every=60):
                     continue
                 t0 = time.time()
                 ok = revive_instance(cfg, st, i)
+                mine.add(i['pgid'])
                 slow[k] = 0
                 say(f'oTree {k} ({i["session_config"]}) was {h}; '
                     + (f'running again after {time.time() - t0:.1f} s' if ok else 'revive FAILED'))
             if not port_open(st['desk_url']) and may_revive('desk', 'front desk', 'desk.log'):
                 ok = revive_desk(cfg, st)
+                mine.add(st['desk_pgid'])
                 say('front desk was dead; ' + ('running again' if ok else 'revive FAILED'))
             tick += 1
             if tick % 10 == 1:   # about every 30 s: note when a room is moved to a session fanout did not create
@@ -1104,7 +1119,39 @@ def collect_export(st):
     w.writeheader()
     w.writerows(rows)
     files['all_wide.csv'] = buf.getvalue()
+    files.update(long_tables(cols, rows))
     return files, len(rows)
+
+
+WIDE_COL = re.compile(r'([^.]+)\.(\d+)\.(player|group|subsession)\.(.+)')
+
+
+def long_tables(cols, rows):
+    """The wide table turned long: one file per app, 'long_<app>.csv', with one row per participant and round
+    (the shape of oTree's own per-app export). Each row keeps the fanout_ columns and the participant. and
+    session. columns of that participant, then round_number, then the player., group. and subsession. fields."""
+    fixed = [c for c in cols if not WIDE_COL.fullmatch(c)]
+    apps = {}   # app -> {round: {'player.x': wide column}}, in the order of the wide table
+    for c in cols:
+        m = WIDE_COL.fullmatch(c)
+        if m:
+            app, rnd, level, field = m.groups()
+            apps.setdefault(app, {}).setdefault(int(rnd), {})[f'{level}.{field}'] = c
+    files = {}
+    for app, rounds in apps.items():
+        fields = []
+        for by_round in rounds.values():
+            fields += [f for f in by_round if f not in fields]
+        buf = io.StringIO(newline='')
+        w = csv.writer(buf)
+        w.writerow(fixed + ['round_number'] + fields)
+        for r in rows:
+            if not any(c in r for by_round in rounds.values() for c in by_round.values()):
+                continue   # this participant's server does not run this app
+            for rnd in sorted(rounds):
+                w.writerow([r.get(c, '') for c in fixed] + [rnd] + [r.get(rounds[rnd].get(f, ''), '') for f in fields])
+        files[f'long_{app}.csv'] = buf.getvalue()
+    return files
 
 
 def export(cfg):

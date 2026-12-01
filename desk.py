@@ -3,6 +3,7 @@
   /join?participant_label=X   send the participant to an oTree server; the same label always returns to the same one
   /room/<name>?participant_label=X   same as /join (so that ordinary oTree room links can be handed out)
   /desk                       head counts for every server (refreshes every few seconds)
+                              and the load: CPU, memory and answer time of each server (Linux)
   /desk/inst/<k>              one row per participant of oTree server k (page, round, group, time since the last request)
   /status.json                the same as JSON
   /desk/export.zip            the data of every server in one zip (always asks for the admin password)
@@ -130,7 +131,7 @@ WORDS = dict(
             moved='The room leads to another session ({c}), not to the one started here ({r}). It was probably created '
                   'again on the admin pages. The numbers below are for {r}.',
             noroom='No session is linked to the room (it was probably deleted on the admin pages).',
-            export='Download the data of all servers (zip)', busy='A download is already running. Try again in a minute.',
+            export='Download the data of all servers (zip, wide and long)', busy='A download is already running. Try again in a minute.',
             each='each participant', back='all servers', notyet='Seats not started', label='Label', state='State',
             app='App', group='Group', onpage='On this page', idle='Last request', ago='{t} ago', progress='Progress',
             marks='Marks', sort='Order', s_watch='needs attention first', s_label='label', s_page='progress',
@@ -178,7 +179,17 @@ WORDS = dict(
             r_running='A reset is already running.',
             r_wait='Emptying the databases and starting again. This page moves to the overview by itself when it is done.',
             r_slow='This is taking longer than expected. The log is {f} on the server.',
-            r_last='Last reset: {t}'),
+            r_last='Last reset: {t}',
+            l_load='Load', l_wait='The first reading comes in a few seconds.', l_linux='The load is shown on Linux only.',
+            l_note='Answer: if it goes over 1 second, that condition is crowded (participants wait). CPU: one oTree can '
+                   'use at most one core (100%); near 100% it cannot go any faster. Crowded rows turn red. '
+                   'Readings every 5 seconds; "highest" and "slowest" are over the last 5 minutes.',
+            l_levels='The bar turns yellow from {y}% and red from {r}%.',
+            l_what='Part', l_cpu='CPU now', l_peak='CPU highest', l_mem='Memory', l_ms='Answer now', l_mspeak='Answer slowest',
+            l_db='Database (PostgreSQL)', l_desk='Front desk and this page', l_web='Web server (Caddy)',
+            l_cores='Each core', l_core='core {c}', l_cpeak='highest {p}',
+            l_noans='no answer', cpu_all='CPU of the machine', mem_all='Memory in use',
+            cpu_note='highest in 5 min {p}'),
     ja=dict(title='実験の状況', at='{t} 時点（10秒ごとに更新）', started='開始した人', seats='席 {n}',
             playing='進行中', waiting='待機ページ', stale='90秒操作なし', finished='最後のページまで進んだ人',
             servers='動いている oTree', load='負荷 {x}', watch='見張り', on='動作中', off='止まっています',
@@ -187,7 +198,7 @@ WORDS = dict(
             nobody='いまページにいる人はいません', error='データベースを読めません',
             moved='部屋が別のセッション {c} に付いています（記録は {r}）．管理画面で作り直された可能性があります．下の数字は {r} の分です．',
             noroom='部屋にセッションが付いていません（管理画面で消された可能性があります）．',
-            export='すべての条件のデータをダウンロード（zip）', busy='ほかのダウンロードが進行中です．1分ほど待って，もう一度押してください．',
+            export='すべての条件のデータをダウンロード（zip・wide と long）', busy='ほかのダウンロードが進行中です．1分ほど待って，もう一度押してください．',
             each='参加者ごと', back='全体に戻る', notyet='未開始の席', label='ラベル', state='状態',
             app='アプリ', group='グループ', onpage='このページにいる時間', idle='最後の通信', ago='{t} 前', progress='進み具合',
             marks='印', sort='並び順', s_watch='注意が要る順', s_label='ラベル', s_page='進み具合',
@@ -230,7 +241,17 @@ WORDS = dict(
             r_running='ほかの画面からすでに空にしています．',
             r_wait='データベースを空にして立ち上げ直しています．終わると，このページは自動で全体の画面に移ります．',
             r_slow='思ったより時間がかかっています．記録はサーバーの {f} にあります．',
-            r_last='前に空にした時刻：{t}'))
+            r_last='前に空にした時刻：{t}',
+            l_load='負荷', l_wait='数秒後に最初の値が出ます．', l_linux='負荷は Linux でだけ表示します．',
+            l_note='応答：1秒を超えたら，その条件は混んでいます（参加者が待たされます）．'
+                   'CPU：1つの oTree はコア1個分（100%）までしか使えません．100%に近いと，それ以上速くなりません．'
+                   '混んでいる行は赤字になります．5秒ごとに測り，「最大」「最も遅い」は直近5分の値です．',
+            l_levels='棒は {y}% から黄色，{r}% から赤になります．',
+            l_what='部分', l_cpu='CPU いま', l_peak='CPU 最大', l_mem='メモリ', l_ms='応答 いま', l_mspeak='応答 最も遅い',
+            l_db='データベース（PostgreSQL）', l_desk='案内係とこの画面', l_web='Web サーバー（Caddy）',
+            l_cores='コアごと', l_core='コア {c}', l_cpeak='最大 {p}',
+            l_noans='応答なし', cpu_all='機械全体の CPU', mem_all='使っているメモリ',
+            cpu_note='5分の最大 {p}'))
 DASH = STATE.get('dashboard', {})
 W = {**WORDS.get(DASH.get('language', 'en'), WORDS['en']), **({'title': DASH['title']} if DASH.get('title') else {})}
 CSS = ('body{font:15px/1.5 -apple-system,"Hiragino Sans",sans-serif;margin:16px;color:#222;background:#fff}'
@@ -248,7 +269,12 @@ CSS = ('body{font:15px/1.5 -apple-system,"Hiragino Sans",sans-serif;margin:16px;
        'text-decoration:none;font-size:13px;font-weight:600;margin:6px 4px 0 0}a.btn:hover{background:#f2f2f2}'
        '.d{padding:10px;margin:10px 0;overflow-x:auto}'
        '.d h2{font-size:15px;margin:0 0 6px}.d td,.d th{text-align:left;padding:3px 8px;white-space:nowrap}'
-       '.d th{border-bottom:1px solid #ddd;color:#666}.d td.n,.d th.n{text-align:right}.d tr.fin td{color:#999}')
+       '.d th{border-bottom:1px solid #ddd;color:#666}.d td.n,.d th.n{text-align:right}.d tr.fin td{color:#999}'
+       '.cores{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:6px;margin:4px 0 10px}'
+       '.cores>div{border:1px solid #e2e2e2;border-radius:6px;padding:4px 8px;font-size:13px}.cores b{float:right}'
+       '.cores .b{margin:4px 0 2px}.cores .b div{background:#8c959f}'
+       '.cores .mid{border:2px solid #d4a017;background:#fff8e1}.cores .mid .b div{background:#d4a017}.cores .mid b{color:#8a6100}'
+       '.cores .hi{border:2px solid #c0352b;background:#fdecea}.cores .hi .b div{background:#c0352b}.cores .hi b{color:#c0352b}')
 BAR, BAR_HIT = '#555b63', '#1f2328'   # progress bar: below the target / target reached
 
 
@@ -275,6 +301,168 @@ def machine():
     return dict(load=os.getloadavg()[0], free_gb=shutil.disk_usage(run).free / 1e9, watching=watching, revived=revived)
 
 
+# Load: a thread reads /proc every LOAD_EVERY seconds (Linux only) and times one small request to each oTree.
+LOAD_EVERY, LOAD_KEEP = 5, 60   # 60 readings = the last 5 minutes
+LOAD = dict(now=None, hist=[])
+CORE_YELLOW, CORE_RED = 60, 80   # a core's bar turns yellow, then red, from these percentages
+
+
+def read_procs():
+    """pid -> (process group, CPU ticks so far, memory in bytes, name), for every process that is still running."""
+    size, out = os.sysconf('SC_PAGE_SIZE'), {}
+    for d in os.listdir('/proc'):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f'/proc/{d}/stat') as f:
+                s = f.read()
+        except OSError:
+            continue
+        f = s[s.rindex(')') + 2:].split()   # fields after the name: state, ppid, pgrp, ... utime (12), stime (13), ..., rss (22)
+        if f[0] != 'Z':
+            out[int(d)] = (int(f[2]), int(f[11]) + int(f[12]), int(f[21]) * size, s[s.index('(') + 1:s.rindex(')')])
+    return out
+
+
+def read_cpu():
+    """(busy, total) CPU ticks: first of the whole machine, then of each core (cpu0, cpu1, ...)."""
+    out = []
+    with open('/proc/stat') as f:
+        for line in f:
+            if not line.startswith('cpu'):
+                break
+            v = [int(x) for x in line.split()[1:9]]
+            out.append((sum(v) - v[3] - v[4], sum(v)))
+    return out
+
+
+def read_mem():
+    """(used, total) memory in bytes."""
+    m = {}
+    with open('/proc/meminfo') as f:
+        for line in f:
+            name, value = line.split(':', 1)
+            m[name] = int(value.split()[0]) * 1024
+    return m['MemTotal'] - m.get('MemAvailable', m['MemFree']), m['MemTotal']
+
+
+def answer_ms(url, key):
+    """How long one small request to this oTree takes (what a participant waits, at the least); None = no answer in 5 s."""
+    import urllib.request
+    t0 = time.time()
+    try:
+        urllib.request.urlopen(urllib.request.Request(url + '/api/otree_version', headers={'otree-rest-key': key}),
+                               timeout=5).read()
+    except Exception:
+        return None
+    return (time.time() - t0) * 1000
+
+
+def load_loop():
+    tick = os.sysconf('SC_CLK_TCK')
+    before = None
+    while True:
+        try:
+            t, procs, cpu = time.time(), read_procs(), read_cpu()
+            try:
+                st = json.loads(STATE_PATH.read_text())   # the process groups change when the watcher restarts a server
+            except (OSError, ValueError):
+                st = STATE
+            groups = {('k', i['k']): i.get('pgid') for i in st['instances']}
+            groups[('desk', 0)] = os.getpgrp()
+            ms = {}
+            threads = [threading.Thread(target=lambda i=i: ms.__setitem__(i['k'], answer_ms(i['url'], st['rest_key'])))
+                       for i in st['instances']]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            if before:
+                bt, bprocs, bcpu = before
+                ncores = os.cpu_count() or 1
+                use = lambda pids: sum(procs[p][1] - bprocs[p][1] for p in pids if p in bprocs) / tick / (t - bt) * 100  # noqa: E731
+                rows, seen = {}, set()
+                for key, pgid in groups.items():
+                    pids = [p for p, v in procs.items() if v[0] == pgid]
+                    seen.update(pids)
+                    rows[key] = dict(cpu=use(pids), mem=sum(procs[p][2] for p in pids), ms=ms.get(key[1]) if key[0] == 'k' else None)
+                for key, names in ((('db', 0), ('postgres',)), (('web', 0), ('caddy',))):
+                    pids = [p for p, v in procs.items() if v[3].startswith(names) and p not in seen]
+                    seen.update(pids)
+                    rows[key] = dict(cpu=use(pids), mem=sum(procs[p][2] for p in pids), ms=None)
+                used, total = read_mem()
+                pct = [(a[0] - b[0]) / max(1, a[1] - b[1]) * 100 for a, b in zip(cpu, bcpu)]
+                now = dict(t=t, cores=ncores, cpu=pct[0], per_core=pct[1:], mem_used=used, mem_total=total, rows=rows)
+                with LOCK:
+                    LOAD['now'] = now
+                    LOAD['hist'] = (LOAD['hist'] + [now])[-LOAD_KEEP:]
+            before = (t, procs, cpu)
+        except Exception as err:   # the page must go on even if /proc cannot be read
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} load reading failed: {err!r}", flush=True)
+        time.sleep(LOAD_EVERY)
+
+
+def load_json():
+    """The load for /status.json (keys as strings)."""
+    with LOCK:
+        now = LOAD['now']
+    if not now:
+        return None
+    return {**{k: v for k, v in now.items() if k != 'rows'}, 'rows': {f'{a}{b or ""}': v for (a, b), v in now['rows'].items()}}
+
+
+def peak(key, field):
+    """The highest value of the last 5 minutes."""
+    with LOCK:
+        values = [h['rows'][key][field] if key else h[field] for h in LOAD['hist'] if not key or key in h['rows']]
+    values = [v for v in values if v is not None]
+    return max(values) if values else None
+
+
+def core_peaks():
+    """The highest use of each core over the last 5 minutes."""
+    with LOCK:
+        hist = [h['per_core'] for h in LOAD['hist']]
+    return [max(c) for c in zip(*hist)] if hist else []
+
+
+def ms_text(v):
+    return W['l_noans'] if v is None else f'{v:.0f} ms' if v < 1000 else f'{v / 1000:.1f} s'
+
+
+def load_section(e):
+    """Table of the load: the machine, each oTree, the database, the front desk."""
+    with LOCK:
+        now = LOAD['now']
+    if not now:
+        return f'<div class="d"><h2>{e(W["l_load"])}</h2><small>{e(W["l_wait"] if sys.platform.startswith("linux") else W["l_linux"])}</small></div>'
+    gb = lambda b: f'{b / 1e9:.1f} GB' if b >= 1e9 else f'{b / 1e6:.0f} MB'   # noqa: E731
+    out = [f'<div class="d"><h2>{e(W["l_load"])}</h2><small>{e(W["l_note"].format(n=now["cores"]))}</small>'
+           f'<h2 style="margin-top:8px">{e(W["l_cores"])}</h2><div class="cores">']
+    for c, (v, p) in enumerate(zip(now['per_core'], core_peaks())):
+        level = 'hi' if v >= CORE_RED else 'mid' if v >= CORE_YELLOW else ''
+        out.append(f'<div class="{level}"><span>{e(W["l_core"].format(c=c))}</span><b>{v:.0f}%</b>'
+                   f'<div class="b"><div style="width:{max(2, min(100, round(v)))}%"></div></div>'
+                   f'<small>{e(W["l_cpeak"].format(p=f"{p:.0f}%"))}</small></div>')
+    out.append(f'</div><small>{e(W["l_levels"].format(y=CORE_YELLOW, r=CORE_RED))}</small>'
+               f'<table><tr><th>{e(W["l_what"])}<th class="n">{e(W["l_cpu"])}'
+               f'<th class="n">{e(W["l_peak"])}<th class="n">{e(W["l_mem"])}<th class="n">{e(W["l_ms"])}'
+               f'<th class="n">{e(W["l_mspeak"])}</tr>')
+    names = {('k', k): f'{W["no"].format(k=k)}　{INST[k]["session_config"]}' for k in ORDER}
+    names.update({('db', 0): W['l_db'], ('desk', 0): W['l_desk'], ('web', 0): W['l_web']})
+    for key, name in names.items():
+        r = now['rows'].get(key)
+        if not r:
+            continue
+        hot = key[0] == 'k' and (r['cpu'] >= 80 or r['ms'] is None or r['ms'] >= 1000)
+        p, mp = peak(key, 'cpu'), peak(key, 'ms') if key[0] == 'k' else None
+        out.append(f'<tr{" class=w" if hot else ""}><td>{e(name)}<td class="n">{r["cpu"]:.0f}%<td class="n">'
+                   f'{"" if p is None else f"{p:.0f}%"}<td class="n">{gb(r["mem"])}<td class="n">'
+                   f'{ms_text(r["ms"]) if key[0] == "k" else ""}<td class="n">{ms_text(mp) if mp is not None else ""}</tr>')
+    out.append('</table></div>')
+    return ''.join(out)
+
+
 def page(data):
     e = html.escape
     rows, target = data['instances'], DASH.get('target')
@@ -298,7 +486,15 @@ def page(data):
         out.append(tile(title, sum(s.get('counts', {}).get(title, 0) for s in rows)))
     out += [tile(W['servers'], f'{up} / {len(rows)}', W['load'].format(x=f'{m["load"]:.2f}'), up < len(rows)),
             tile(W['watch'], W['on'] if m['watching'] else W['off'], W['revived'].format(n=m['revived']), not m['watching']),
-            tile(W['disk'], f'{m["free_gb"]:.0f} GB', bad=m['free_gb'] < 5), '</div><div class="g">']
+            tile(W['disk'], f'{m["free_gb"]:.0f} GB', bad=m['free_gb'] < 5)]
+    with LOCK:
+        now = LOAD['now']
+    if now:
+        p = peak(None, 'cpu')
+        out += [tile(W['cpu_all'], f'{now["cpu"]:.0f}%', W['cpu_note'].format(p=f'{p:.0f}%'), now['cpu'] >= 80),
+                tile(W['mem_all'], f'{now["mem_used"] / 1e9:.1f} GB', f' / {now["mem_total"] / 1e9:.0f} GB',
+                     now['mem_used'] >= 0.9 * now['mem_total'])]
+    out.append('</div><div class="g">')
     for s in rows:
         ok = s['alive'] and 'error' not in s
         rec, now_in = INST[s['k']].get('session_code'), s.get('room_session', INST[s['k']].get('session_code'))
@@ -332,6 +528,7 @@ def page(data):
         out.append(f'<div><a class="btn" href="/desk/inst/{s["k"]}" target="_top">{e(W["each"])}</a>'
                    f'<a class="btn" href="{e(s["admin"])}" target="_top">{e(W["admin"])}</a></div></div>')
     out.append('</div>')
+    out.append(load_section(e))
     return ''.join(out)
 
 
@@ -780,7 +977,7 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, buf.getvalue(), 'application/zip',
                              filename=time.strftime('otree_fanout_%Y%m%d_%H%M%S.zip'))
         if u.path == '/status.json':
-            return self.send(200, json.dumps(status(), ensure_ascii=False), 'application/json')
+            return self.send(200, json.dumps({**status(), 'load': load_json()}, ensure_ascii=False), 'application/json')
         if u.path in ('/', '/desk'):
             return self.send(200, page(status()))
         if u.path == '/desk/sessions':
@@ -844,4 +1041,6 @@ class Server(ThreadingHTTPServer):
 
 
 if __name__ == '__main__':
+    if os.path.exists('/proc/stat'):
+        threading.Thread(target=load_loop, daemon=True).start()
     Server((sys.argv[2], int(sys.argv[3])), H).serve_forever()
