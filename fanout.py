@@ -1024,6 +1024,8 @@ def summarize(inst, stale_after=90, count=None, participants=None):
             continue
         name = f"{p['app']}/{p['page']}"
         s['pages'][name] = s['pages'].get(name, 0) + 1
+        if p['round'] is None:   # no round number yet (e.g. just arrived in a new app); count the page only
+            continue
         r = s['rounds'].setdefault(name, [p['round'], p['round']])
         r[0], r[1] = min(r[0], p['round']), max(r[1], p['round'])
     return s
@@ -1101,7 +1103,15 @@ def collect_export(st):
     of a session that fanout did not start on that server (one created again on the admin pages)."""
     files, rows, cols = {}, [], ['fanout_instance', 'fanout_session_config', 'fanout_other_session']
     for i in st['instances']:
-        text = http(i['url'] + '/api/export_wide', st['rest_key']).decode('utf-8-sig')
+        try:
+            text = http(i['url'] + '/api/export_wide', st['rest_key']).decode('utf-8-sig')
+        except urllib.error.HTTPError as e:
+            if e.code < 500:
+                raise
+            # after the database was restarted (e.g. by an automatic system update), the first request of each
+            # oTree fails once while it connects again; the second one works
+            time.sleep(1)
+            text = http(i['url'] + '/api/export_wide', st['rest_key']).decode('utf-8-sig')
         files[f"inst{i['k']}_wide.csv"] = text
         reader = csv.DictReader(io.StringIO(text))
         for c in reader.fieldnames or []:

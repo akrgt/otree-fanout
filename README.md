@@ -246,6 +246,26 @@ CSV files, point oTree at the restored database and export. In one test (7 condi
 total, with no visible increase in the wait of light requests. In the same test the oTree process
 used at most 128 MB around the exports that do go through oTree (`export` and the zip).
 
+## Study design and a pre-registration draft (optional)
+
+A hand-written config works as before. To lay out the design on a page instead, run `python design.py fanout.toml`
+and open http://127.0.0.1:8300/ (on that machine only).
+
+- It reads the oTree project of the config ("project") as text and lists the session configs and the fields of each
+  app's Player. The apps are not run.
+- Enter factors and levels, and a table of conditions (session config, values handed to it, levels, seats, planned
+  N). "Make one condition per combination" fills the table with every combination.
+- "Save to the config" writes the conditions back as `[[instance]]` and keeps the design in `[design]`; every other
+  setting stays. The earlier file is moved into `_trash_YYYYMMDD/` next to it (its comments are not carried over).
+- "Write the pre-registration draft" writes, into `prereg/`, the answers to AsPredicted's questions with the parts
+  that follow from the design filled in (conditions, sample size, dependent variables, title), plus a copy of the
+  design and its SHA-256. The questions follow AsPredicted version 2.00 (eleven questions, as of December 2026);
+  the multiple-choice ones (data collected, type of study, data source) are chosen on the page. With `[dashboard] language = "ja"`, the questions and choices
+  also show a Japanese rendering. It is a draft
+  until it is registered.
+- The values handed to the session config and the planned N are kept in the config, but `up` does not hand them
+  to oTree yet.
+
 ## How it works
 
 **Why one oTree server uses one core.** oTree processes page loads and live updates (the websocket
@@ -293,6 +313,11 @@ their oTree server. The participant sees one address from start to finish.
 - **The admin password changes with every `up`.** To keep one password, set `admin_password = "${FANOUT_ADMIN_PASSWORD}"` in the config and define that environment variable before `up` (at least 8 characters; do not write the password itself into a file you share).
 - If `settings.py` sets `DATABASE_URL` itself, the copy overrides it with the configured value, and
   `up` checks where each server is really connected before erasing anything.
+- **Ubuntu's automatic updates may restart the database during a study.** When unattended-upgrades updates a
+  library that PostgreSQL uses, it restarts PostgreSQL (for less than a second). Each oTree server then fails its
+  first request once and connects again; participants' pages reconnect by themselves, and the download of all
+  data tries once more. During a study, turn the automatic updates off or keep them from restarting services,
+  and turn them back on afterwards.
 
 ## Overview page
 
