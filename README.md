@@ -21,9 +21,6 @@ You watch all servers on one page and download one merged CSV at the end.
   (typically: one pool per condition), and you expect more simultaneous participants than one oTree
   server handles comfortably. In our test, one oTree server with 320 simultaneous participants used
   about three quarters of a CPU core (see [Load test](#load-test)).
-- No, if participants who are on different oTree servers must be able to meet in one group or one
-  market. Groups cannot span servers. With one server per condition, everyone in a condition is on
-  the same server, so one group or one market within a condition works (that server uses one core).
 - It runs on a Linux server that you manage yourself (for example a cloud virtual machine with
   Ubuntu). It is not an add-on for Heroku or oTree Hub.
 
